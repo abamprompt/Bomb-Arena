@@ -3321,11 +3321,27 @@ BA.modules['scenes/LobbyScene.js'] = (() => {
       this.model.onChange = () => this.refresh();
       if (!this.practice) {
         this.model.onStart = (match) => this.launch(match);
-        this.model.onClosed = (why) => { toast(this, why || 'Room closed', '#ffd45c', 2500); this.time.delayedCall(900, () => fadeTo(this, 'Rooms')); };
+        const room = this.model;   // this scene object is reused later, so remember which room this is
+        this.model.onClosed = (why) => {
+          const msg = why || 'Room closed';
+          if (this.sys && this.sys.isActive() && this.model === room) { toast(this, msg, '#ffd45c', 2500); this.time.delayedCall(900, () => fadeTo(this, 'Rooms')); return; }
+          // Mid-match (this screen is closed): tell the player on the HUD, then go back to the room list.
+          const sm = this.game.scene, hud = sm.getScene('Hud');
+          if (hud && hud.sys.isActive()) toast(hud, msg, '#ffd45c', 2500);
+          setTimeout(() => {
+            try { room?.leave?.(); } catch (e) { /* already gone */ }
+            for (const k of ['Settings', 'Hud', 'Game']) if (sm.isActive(k) || sm.isPaused(k)) sm.stop(k);
+            if (!sm.isActive('Rooms')) sm.start('Rooms');
+          }, 1600);
+        };
       }
       this.refresh();
       this.scale.on('resize', this.onResize, this);
-      this.events.once('shutdown', () => this.scale.off('resize', this.onResize, this));
+      this.events.once('shutdown', () => {
+        this.scale.off('resize', this.onResize, this);
+        // Stop network updates from drawing on this (now closed) screen.
+        if (this.model && !this.practice) this.model.onChange = () => {};
+      });
       this.cameras.main.fadeIn(200, 3, 9, 26);
     }
 
@@ -3364,7 +3380,8 @@ BA.modules['scenes/LobbyScene.js'] = (() => {
     }
 
     refresh() {
-      if (!this.slotObjs) return;
+      // Online lobbies call this from network events: ignore calls after this screen has closed.
+      if (!this.slotObjs || !this.sys || !this.sys.isActive() || !this.slotObjs[0]?.name?.active) return;
       const m = this.model;
       const L = this.L;
       m.slots().forEach((p, i) => {
