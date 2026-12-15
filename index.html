@@ -1754,8 +1754,11 @@ BA.modules['net/backend.js'] = (() => {
   const { app } = BA.modules['state.js'];
 
   let supabase = null;
+  let accessToken = null;
   /** Current client (null until configured). Use this from other sections: it always returns the live value. */
   function db() { return supabase; }
+  /** Latest access token, kept for the page-close clean-up (which cannot wait for async auth calls). */
+  function token() { return accessToken; }
 
   function backendStatus() {
     const cfg = window.BA_CONFIG || {};
@@ -1778,6 +1781,7 @@ BA.modules['net/backend.js'] = (() => {
       realtime: { params: { eventsPerSecond: 30 } },
     });
     supabase.auth.onAuthStateChange((_e, session) => {
+      accessToken = session?.access_token ?? null;
       app.user = session?.user ?? null;
       if (!app.user) app.profile = null;
     });
@@ -1788,6 +1792,7 @@ BA.modules['net/backend.js'] = (() => {
     if (!supabase) return null;
     try {
       const { data } = await supabase.auth.getSession();
+      accessToken = data.session?.access_token ?? null;
       if (!data.session) { app.user = null; return null; }
       app.user = await window.baGetCurrentUser(supabase);
       if (app.user?.user_metadata?.app !== 'bomb_arena') {
@@ -1819,7 +1824,7 @@ BA.modules['net/backend.js'] = (() => {
     app.user = null;
     app.profile = null;
   }
-  return { supabase, db, backendStatus, initBackend, refreshUser, signIn, signUp, signOut };
+  return { supabase, db, token, backendStatus, initBackend, refreshUser, signIn, signUp, signOut };
 })();
 
 // ===================================================================================
@@ -1833,8 +1838,12 @@ BA.modules['net/rooms.js'] = (() => {
   //     Other clients only send inputs; they cannot place a bomb without the host checking the answer.
   //   * Match results are written by ONE server-side function (ba_submit_match_result) that checks
   //     the caller is the room host and that every listed player is a member of the room.
-  //   * Known gap: a modified host client could still report a false winner. See docs/MULTIPLAYER.md.
-  const { db } = BA.modules['net/backend.js'];
+  //   * Known gap: a modified host client could still report a false winner.
+  //   * Every broadcast message is signed (ECDSA P-256) with a key made fresh on each page load. Each
+  //     player's public key is stored in their own ba_room_players row, so nobody can send a message
+  //     in another player's name (for example, fake host snapshots). See docs/supabase-security.sql.
+  //   * Room channels are private: only members of the room may join them (Realtime Authorization).
+  const { db, token } = BA.modules['net/backend.js'];
   const { app, displayName } = BA.modules['state.js'];
   const { ROBOTS } = BA.modules['core/constants.js'];
 
@@ -1847,7 +1856,7 @@ BA.modules['net/rooms.js'] = (() => {
     results: 'ba_match_results',
     col: {
       room: { id: 'id', code: 'code', host: 'host_id', private: 'is_private', difficulty: 'difficulty', status: 'status', created: 'created_at' },
-      member: { room: 'room_id', player: 'player_id', robot: 'robot', ready: 'is_ready', slot: 'slot' },
+      member: { room: 'room_id', player: 'player_id', robot: 'robot', ready: 'is_ready', slot: 'slot', key: 'pubkey' },
       player: { id: 'id', username: 'username' },
       stats: { player: 'player_id', matches: 'matches_played', wins: 'wins', losses: 'losses', points: 'ranking_points', robot: 'favorite_robot' },
     },
@@ -1855,6 +1864,35 @@ BA.modules['net/rooms.js'] = (() => {
   };
   const C = SCHEMA.col;
   const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion
+  const STALE_ROOM_MS = 30 * 60 * 1000; // waiting rooms older than this are not listed
+
+  // ---------- message signing ----------
+  const KEY_ALG = { name: 'ECDSA', namedCurve: 'P-256' };
+  const SIGN_ALG = { name: 'ECDSA', hash: 'SHA-256' };
+  const enc = new TextEncoder();
+  const toB64 = (buf) => { let t = ''; for (const b of new Uint8Array(buf)) t += String.fromCharCode(b); return btoa(t); };
+  const fromB64 = (str) => Uint8Array.from(atob(str), (c) => c.charCodeAt(0));
+  let keyPairP = null;
+  // One key pair per page load. The private key cannot be exported.
+  function keyPair() { return keyPairP || (keyPairP = crypto.subtle.generateKey(KEY_ALG, false, ['sign', 'verify'])); }
+  async function myPublicKey() { return toB64(await crypto.subtle.exportKey('raw', (await keyPair()).publicKey)); }
+  async function signText(text) { return toB64(await crypto.subtle.sign(SIGN_ALG, (await keyPair()).privateKey, enc.encode(text))); }
+  async function verifyText(key, sig, text) {
+    try { return await crypto.subtle.verify(SIGN_ALG, key, fromB64(sig), enc.encode(text)); } catch { return false; }
+  }
+
+  // ---------- page-close clean-up ----------
+  let activeLobby = null;
+  let closedWithLobby = false;
+  addEventListener('pagehide', () => {
+    if (!activeLobby) return;
+    closedWithLobby = true;
+    activeLobby.leaveNow();
+  });
+  addEventListener('pageshow', (e) => {
+    // Restored from the back/forward cache after we already left the room: start clean.
+    if (e.persisted && closedWithLobby) location.reload();
+  });
 
   function need() {
     if (!db()) throw new Error('Online play is not configured.');
@@ -1880,6 +1918,7 @@ BA.modules['net/rooms.js'] = (() => {
     const { data, error } = await db().from(SCHEMA.rooms)
       .select(`${C.room.id}, ${C.room.code}, ${C.room.host}, ${C.room.difficulty}, ${C.room.status}, ${C.room.created}, members:${SCHEMA.roomPlayers}(${C.member.player})`)
       .eq(C.room.private, false).eq(C.room.status, 'waiting')
+      .gt(C.room.created, new Date(Date.now() - STALE_ROOM_MS).toISOString())
       .order(C.room.created, { ascending: false }).limit(12);
     if (error) throw friendly(error);
     const hostIds = [...new Set(data.map((r) => r[C.room.host]))];
@@ -1939,6 +1978,7 @@ BA.modules['net/rooms.js'] = (() => {
   async function addMember(roomId) {
     const { error } = await db().from(SCHEMA.roomPlayers).upsert({
       [C.member.room]: roomId, [C.member.player]: app.profile.id, [C.member.robot]: app.robot, [C.member.ready]: false,
+      [C.member.key]: await myPublicKey(),
     }, { onConflict: `${C.member.room},${C.member.player}` });
     if (error) throw friendly(error);
   }
@@ -1964,21 +2004,32 @@ BA.modules['net/rooms.js'] = (() => {
       this.ctl = null;
       this.dropTimers = new Map();
       this.net = { send: (msg, o) => this.send(msg, o), onMessage: null };
+      this.keys = new Map();              // player id -> { raw, k, at, last }
+      this.seqOut = Date.now() * 1000;    // rises across lobby sessions on this page, so old messages cannot be replayed
+      this.sendChain = Promise.resolve(); // keeps outgoing messages in order while they are signed
+      this.recvChain = Promise.resolve(); // keeps incoming messages in order while they are checked
+      activeLobby = this;
       try { sessionStorage.setItem('ba_room', this.roomId); } catch { /* ignore */ }
       this.#connect();
     }
 
     #connect() {
       const ch = this.channel = db().channel(`ba-room-${this.roomId}`, {
-        config: { presence: { key: this.myId }, broadcast: { self: false, ack: false } },
+        config: { private: true, presence: { key: this.myId }, broadcast: { self: false, ack: false } },
       });
       ch.on('presence', { event: 'sync' }, () => { this.presence = ch.presenceState(); this.#onPresence(); this.onChange(); });
       ch.on('presence', { event: 'leave' }, ({ key }) => this.#onLeave(key));
       ch.on('presence', { event: 'join' }, ({ key }) => this.#onJoin(key));
       ch.on('broadcast', { event: 'm' }, ({ payload }) => this.#onBroadcast(payload));
-      ch.subscribe(async (status) => {
-        if (status === 'SUBSCRIBED') await this.#track();
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') console.warn('realtime', status);
+      // Private channels check the signed-in user's token, so hand it to Realtime before joining.
+      db().auth.getSession().then(({ data }) => {
+        if (data.session) db().realtime.setAuth(data.session.access_token);
+      }).catch(() => {}).finally(() => {
+        if (this.channel !== ch) return;
+        ch.subscribe(async (status) => {
+          if (status === 'SUBSCRIBED') await this.#track();
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') console.warn('realtime', status);
+        });
       });
     }
 
@@ -2023,7 +2074,47 @@ BA.modules['net/rooms.js'] = (() => {
       }
     }
 
-    #onBroadcast({ from, msg }) {
+    #onBroadcast(payload) {
+      this.recvChain = this.recvChain
+        .then(() => this.#verify(payload))
+        .then((m) => { if (m) this.#handle(m.from, m.msg); })
+        .catch((e) => console.warn('message dropped', e));
+    }
+
+    /** Public key of a room member, read from their own membership row. */
+    async #keyFor(id, force) {
+      const c = this.keys.get(id);
+      if (c && c.k && !force) return c;
+      if (c && Date.now() - c.at < 3000) return null; // looked up moments ago: do not hammer the database
+      const { data } = await db().from(SCHEMA.roomPlayers).select(C.member.key)
+        .eq(C.member.room, this.roomId).eq(C.member.player, id).maybeSingle();
+      const raw = data?.[C.member.key] || null;
+      if (c && c.raw === raw) { c.at = Date.now(); return c.k ? c : null; }
+      let k = null;
+      if (raw) { try { k = await crypto.subtle.importKey('raw', fromB64(raw), KEY_ALG, false, ['verify']); } catch { k = null; } }
+      const e = { raw, k, at: Date.now(), last: 0 };
+      this.keys.set(id, e);
+      return k ? e : null;
+    }
+
+    /** Returns { from, msg } only for a correctly signed, new message for this room. */
+    async #verify(p) {
+      if (!this.channel || !p || typeof p.from !== 'string' || typeof p.body !== 'string' || typeof p.sig !== 'string') return null;
+      let key = await this.#keyFor(p.from, false);
+      let ok = !!key && await verifyText(key.k, p.sig, p.body);
+      if (!ok) { // the player may have reloaded and made a new key
+        key = await this.#keyFor(p.from, true);
+        ok = !!key && await verifyText(key.k, p.sig, p.body);
+      }
+      if (!ok) return null;
+      let d;
+      try { d = JSON.parse(p.body); } catch { return null; }
+      if (d.r !== this.roomId || typeof d.n !== 'number' || d.n <= key.last) return null; // wrong room or replayed
+      key.last = d.n;
+      return { from: p.from, msg: d.msg };
+    }
+
+    #handle(from, msg) {
       if (!msg) return;
       if (msg.t === 'start') {
         if (from !== this.hostId) return;               // only the host can start matches
@@ -2039,7 +2130,14 @@ BA.modules['net/rooms.js'] = (() => {
 
     send(msg, o = {}) {
       if (!this.channel) return;
-      this.channel.send({ type: 'broadcast', event: 'm', payload: { from: this.myId, msg } }).catch(() => {});
+      const body = JSON.stringify({ r: this.roomId, n: ++this.seqOut, msg });
+      this.sendChain = this.sendChain
+        .then(() => signText(body))
+        .then((sig) => {
+          if (!this.channel) return;
+          this.channel.send({ type: 'broadcast', event: 'm', payload: { from: this.myId, body, sig } }).catch(() => {});
+        })
+        .catch((e) => console.warn('message not sent', e));
       void o;
     }
 
@@ -2113,7 +2211,28 @@ BA.modules['net/rooms.js'] = (() => {
 
     leaveMatch() { this.leave(); }
 
+    /** The page is closing: send the clean-up straight away with keepalive, without waiting on anything. */
+    leaveNow() {
+      if (activeLobby === this) activeLobby = null;
+      try { sessionStorage.removeItem('ba_room'); } catch { /* ignore */ }
+      const cfg = window.BA_CONFIG || {};
+      const t = token();
+      if (!t || !cfg.supabaseUrl) return;
+      const base = `${cfg.supabaseUrl}/rest/v1/`;
+      const headers = { apikey: cfg.supabaseAnonKey, Authorization: `Bearer ${t}`, 'Content-Type': 'application/json', Prefer: 'return=minimal' };
+      const q = encodeURIComponent;
+      try {
+        fetch(`${base}${SCHEMA.roomPlayers}?${C.member.room}=eq.${q(this.roomId)}&${C.member.player}=eq.${q(this.myId)}`,
+          { method: 'DELETE', headers, keepalive: true }).catch(() => {});
+        if (this.isHost) {
+          fetch(`${base}${SCHEMA.rooms}?${C.room.id}=eq.${q(this.roomId)}`,
+            { method: 'PATCH', headers, body: JSON.stringify({ [C.room.status]: 'closed' }), keepalive: true }).catch(() => {});
+        }
+      } catch { /* ignore */ }
+    }
+
     async leave() {
+      if (activeLobby === this) activeLobby = null;
       try { sessionStorage.removeItem('ba_room'); } catch { /* ignore */ }
       const ch = this.channel;
       this.channel = null;
