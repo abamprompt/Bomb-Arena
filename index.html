@@ -4202,6 +4202,7 @@ BA.modules['scenes/SettingsScene.js'] = (() => {
         { key: 'largeMathText', label: 'Large maths text', box: [1100, 547, 1193, 585], lx: 880, ly: 566 },
       ];
       this.labels = [];
+      this.stepXs = [890, 985, 1080, 1175]; // touch-control size steps (needed by redraw)
       this.redraw();
 
       for (const sl of this.sliders) {
@@ -4220,7 +4221,6 @@ BA.modules['scenes/SettingsScene.js'] = (() => {
         f.add(L.rect(tg.box), () => { app.settings[tg.key] = !app.settings[tg.key]; this.redraw(); }, { label: tg.label, radius: 20 * L.s });
       }
       // Touch-control size: 4 steps on the drawn track
-      this.stepXs = [890, 985, 1080, 1175];
       this.stepXs.forEach((x, i) => f.add(L.rect([x - 30, 305, x + 30, 355]), () => { app.settings.touchSize = i; this.redraw(); }, { label: `Touch size ${i + 1}` }));
 
       text(this, L.x(450), L.y(612), 'Move: WASD / Arrows   Bomb: Space   Answer: 1 / 2 / 3   Pause: Esc', { size: 15 * L.s, weight: '700', color: '#bfe6ff', depth: 6 });
