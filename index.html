@@ -5,6 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>BOMB ARENA: Math Battle</title>
 <meta name="claude:search" content="A colourful multiplayer arcade bomb battle game for the browser where four robot heroes race around a grid arena. Players must answer a quick maths question before each bomb is placed. Includes practice against bots, online rooms, power-ups, traps and a leaderboard, in the style of classic grid bomb games.">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#07122b">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/icons/icon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="assets/icons/icon-192.png">
+<link rel="apple-touch-icon" href="assets/icons/icon-180.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Bomb Arena">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Exo+2:wght@500;700;800&display=swap" rel="stylesheet">
 <style>
@@ -44,6 +53,19 @@ html, body {
 @media (orientation: portrait) and (pointer: coarse), (orientation: portrait) and (hover: none) { #rotate { display: grid; } }
 /* Forms (sign in, sign up, room code) can be filled in upright: hide the rotate screen while one is open. */
 body.form-open #rotate { display: none !important; }
+/* INSTALL GAME button (PWA) */
+#install-btn {
+  position: fixed; z-index: 32; right: max(12px, env(safe-area-inset-right)); bottom: max(12px, env(safe-area-inset-bottom));
+  display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 16px 8px 8px; border-radius: 14px; cursor: pointer;
+  font: 800 15px/1 'Exo 2', system-ui, sans-serif; letter-spacing: .5px; color: #2b1500;
+  background: linear-gradient(180deg, #ffe082, #ffb020); border: 2px solid #fff3c4; box-shadow: 0 4px 0 #9a5a00, 0 0 18px rgba(255, 176, 32, .55);
+}
+#install-btn[hidden] { display: none; }
+#install-btn img { width: 30px; height: 30px; border-radius: 8px; }
+#install-btn:active { transform: translateY(2px); box-shadow: 0 1px 0 #9a5a00; }
+body.form-open #install-btn { display: none; }
+.panel ol { margin: 6px 0 0; padding-left: 22px; line-height: 1.55; font-size: 15px; }
+.panel .install-logo { display: block; width: 120px; height: 120px; margin: -6px auto 6px; }
 .rotate-auth { width: min(360px, 88vw); margin-top: 8px; }
 .rotate-auth[hidden] { display: none; }
 .rotate-auth .row { margin-top: 12px; }
@@ -56,6 +78,7 @@ body.form-open #rotate { display: none !important; }
 }
 #boot.done { opacity: 0; pointer-events: none; transition: opacity .4s; }
 .boot-title { font: 800 clamp(40px, 8vw, 84px)/1 'Baloo 2', sans-serif; color: #6fe3ff; text-shadow: 0 0 24px #1aa7ff, 0 4px 0 #0b3b8c; letter-spacing: 2px; }
+.boot-logo { display: block; width: min(62vh, 66vw, 460px); height: auto; aspect-ratio: 1 / 1; margin: 0 auto -2vh; }
 .boot-sub { font: 800 clamp(18px, 3vw, 28px)/1 'Exo 2'; color: var(--gold); letter-spacing: 6px; }
 .boot-bar { width: min(420px, 80vw); height: 14px; border-radius: 8px; background: #0b1d44; border: 2px solid #2c6bd6; overflow: hidden; margin: 18px auto 4px; }
 #boot-fill { height: 100%; width: 0; background: linear-gradient(90deg, #1ac8ff, #7af0ff); transition: width .15s; }
@@ -103,8 +126,7 @@ body.form-open #rotate { display: none !important; }
 </head>
 <body>
 <div id="boot">
-  <div class="boot-title">BOMB ARENA</div>
-  <div class="boot-sub">MATH BATTLE</div>
+  <img class="boot-logo" src="assets/brand/logo.webp" alt="BOMB ARENA: Math Battle" width="640" height="640" decoding="async" fetchpriority="high">
   <div class="boot-bar"><div id="boot-fill"></div></div>
   <div id="boot-msg">Loading game engine…</div>
 </div>
@@ -155,6 +177,9 @@ window.baReportError = (function () {
 window.addEventListener('error', function (e) {
   if (window.__baRunning) { if (!(e.target && e.target !== window)) window.baReportError(e.error || e.message || 'unknown', 'script'); return; }
   if (e.target && e.target !== window && (e.target.src || e.target.href)) {
+    var bad = e.target.src || e.target.href;
+    // Optional extras: the game still runs without web fonts or Supabase (it falls back to offline practice).
+    if (/fonts\.(googleapis|gstatic)\.com|supabase/i.test(bad)) { console.warn('Optional file not loaded:', bad); return; }
     window.baShowError('Could not load: ' + (e.target.src || e.target.href) + '\nCheck your internet connection or that the file was uploaded.');
     return;
   }
@@ -171,6 +196,116 @@ window.addEventListener('unhandledrejection', function (e) { console.warn('unhan
 })();
 </script>
 <div id="overlay" hidden></div>
+<button id="install-btn" type="button" hidden aria-label="Install game"><img src="assets/icons/icon-96.png" alt="">INSTALL GAME</button>
+<script id="ba-pwa">
+// PWA: service worker + INSTALL GAME button. Works on the page's own origin (GitHub Pages).
+(function () {
+  var btn = document.getElementById('install-btn');
+  var ov = document.getElementById('overlay');
+  var deferred = null;          // Chrome's install prompt, saved until the player taps INSTALL GAME
+  var inFrame = false;
+  try { inFrame = window.self !== window.top; } catch (e) { inFrame = true; }
+  var ua = navigator.userAgent || '';
+  var isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var chromiumPrompt = 'BeforeInstallPromptEvent' in window || 'onbeforeinstallprompt' in window;
+
+  function standalone() {
+    return ['standalone', 'fullscreen', 'minimal-ui'].some(function (m) { return window.matchMedia('(display-mode: ' + m + ')').matches; })
+      || navigator.standalone === true;
+  }
+  function installedFlag() { try { return localStorage.getItem('ba_installed') === '1'; } catch (e) { return false; } }
+  function setInstalled(v) { try { v ? localStorage.setItem('ba_installed', '1') : localStorage.removeItem('ba_installed'); } catch (e) { /* ignore */ } }
+
+  // Service worker: only on https (or localhost), only for this folder.
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('service-worker.js', { scope: './' }).catch(function (e) { console.warn('service worker not registered', e); });
+    });
+  }
+
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();         // show our own button instead of the mini-infobar
+    deferred = e;
+    setInstalled(false);        // Chrome offers install again, so it is not installed (any more)
+    update();
+  });
+  window.addEventListener('appinstalled', function () {
+    deferred = null;
+    setInstalled(true);
+    update();
+  });
+
+  // Which kind of button can we honestly offer here?
+  function mode() {
+    if (standalone()) return null;                 // already running as the app
+    if (inFrame) return 'open';                    // browsers never install from inside an iframe
+    if (deferred) return 'prompt';                 // real Chrome install prompt
+    if (installedFlag()) return null;
+    if (chromiumPrompt) return null;               // Chrome/Edge: wait for its prompt (none = installed or not eligible)
+    return 'guide';                                // Safari, Firefox, others: show how to add it
+  }
+  function menuActive() {
+    var g = window.__baGame;
+    var sc = g && g.scene && g.scene.getScene('Menu');
+    return !!(sc && sc.scene.isActive());
+  }
+  function update() {
+    btn.hidden = !(mode() && menuActive() && ov.hidden);
+  }
+  setInterval(update, 700);
+
+  function panel(title, body) {
+    if (!ov.hidden) return;
+    ov.innerHTML = '';
+    var form = document.createElement('div');
+    form.className = 'panel';
+    form.innerHTML = '<img class="install-logo" src="assets/brand/logo.webp" alt="BOMB ARENA: Math Battle"><h2></h2><div class="install-body"></div>' +
+      '<div class="row"><button class="btn" type="button">OK</button></div>';
+    form.querySelector('h2').textContent = title;
+    form.querySelector('.install-body').appendChild(body);
+    form.querySelector('button').addEventListener('click', function () { ov.hidden = true; ov.innerHTML = ''; update(); });
+    ov.appendChild(form);
+    ov.hidden = false;
+  }
+  function steps(list) {
+    var ol = document.createElement('ol');
+    list.forEach(function (t) { var li = document.createElement('li'); li.textContent = t; ol.appendChild(li); });
+    return ol;
+  }
+
+  btn.addEventListener('click', function () {
+    var m = mode();
+    if (m === 'prompt') {
+      var ev = deferred;
+      deferred = null;          // a prompt can only be used once
+      ev.prompt();
+      ev.userChoice.then(function (r) { if (r && r.outcome === 'accepted') setInstalled(true); update(); }).catch(update);
+      return;
+    }
+    if (m === 'open') {
+      // Install must happen on the game's own page, not inside the frame.
+      window.open(location.href.split('#')[0], '_blank', 'noopener');
+      return;
+    }
+    if (m === 'guide') {
+      if (isIOS) {
+        panel('Install on iPhone / iPad', steps([
+          'Open this page in Safari.',
+          'Tap the Share button (square with an arrow).',
+          'Tap "Add to Home Screen", then "Add".',
+          'Open BOMB ARENA from its new icon.'
+        ]));
+      } else {
+        panel('Install BOMB ARENA', steps([
+          'Open this page in Google Chrome (phone or computer).',
+          'Tap INSTALL GAME there, or open the Chrome menu (\u22ee) and choose "Install app" / "Add to Home screen".',
+          'Open BOMB ARENA from its new icon.'
+        ]));
+      }
+    }
+  });
+})();
+</script>
 <script>
 // While a form is open, allow portrait: hide the rotate screen and release the landscape lock.
 (function () {
@@ -2626,7 +2761,11 @@ BA.modules['scenes/BootScene.js'] = (() => {
       msg.textContent = 'Loading robots and arena…';
       this.load.on('progress', (p) => { fill.style.width = `${Math.round(p * 100)}%`; });
       this.failed = [];
-      this.load.on('loaderror', (f) => { this.failed.push(f.src || f.key); console.error('asset failed', f.src); });
+      this.load.on('loaderror', (f) => {
+        if (f.key === 'ba_logo') { console.warn('logo not loaded', f.src); return; } // optional
+        this.failed.push(f.src || f.key); console.error('asset failed', f.src);
+      });
+      this.load.image('ba_logo', src('brand/logo.webp'));
 
       for (const r of ROBOTS) {
         this.load.spritesheet(`${r}_sheet`, src(`characters/${r}/${r}_sheet.webp`), { frameWidth: CELL.w, frameHeight: CELL.h });
@@ -2672,7 +2811,9 @@ BA.modules['scenes/BootScene.js'] = (() => {
           'Please re-upload index.html: the file may have been cut short or changed during upload.');
         return;
       }
-      document.getElementById('boot').classList.add('done');
+      const bootEl = document.getElementById('boot');
+      bootEl.style.opacity = ''; bootEl.style.pointerEvents = ''; // clear any earlier error state
+      bootEl.classList.add('done');
       window.__baRunning = true;
       // One error in a tween, timer, animation or the drawing must not stop Phaser's loop: it asks
       // for the next frame only after the current one finishes. Report it and keep going.
@@ -2722,8 +2863,13 @@ BA.modules['scenes/MenuScene.js'] = (() => {
       this.portrait = null;   // the scene object is reused on restart: drop the previous run's (destroyed) portrait
       const f = this.focus = new FocusGroup(this);
 
-      text(this, L.x(688), L.y(92), 'BOMB ARENA', { title: true, size: 62 * L.s * 1.15, color: '#8ff0ff', glow: '#1aa7ff' });
-      text(this, L.x(688), L.y(225), 'MATH BATTLE', { size: 34 * L.s * 1.1, color: '#ffd45c', glow: '#ff9d00' });
+      if (this.textures.exists('ba_logo')) {
+        // Official logo (square, aspect kept) over the title frames.
+        this.add.image(L.x(688), L.y(140), 'ba_logo').setDisplaySize(292 * L.s, 292 * L.s).setDepth(2);
+      } else {
+        text(this, L.x(688), L.y(92), 'BOMB ARENA', { title: true, size: 62 * L.s * 1.15, color: '#8ff0ff', glow: '#1aa7ff' });
+        text(this, L.x(688), L.y(225), 'MATH BATTLE', { size: 34 * L.s * 1.1, color: '#ffd45c', glow: '#ff9d00' });
+      }
 
       // Robots on their pads
       this.robots = {};
@@ -4056,6 +4202,7 @@ BA.modules['scenes/ResultScene.js'] = (() => {
       const youWon = result.winnerId === result.localId;
 
       const title = !winner ? 'DRAW!' : youWon ? 'VICTORY!' : `${winner.name.toUpperCase()} WINS`;
+      if (this.textures.exists('ba_logo')) this.add.image(L.x(1236), L.y(118), 'ba_logo').setDisplaySize(210 * L.s, 210 * L.s);
       text(this, L.x(362), L.y(138), title, { title: true, size: 50 * L.s * 1.1, color: youWon ? '#ffd45c' : '#ffffff', glow: youWon ? '#ff9d00' : '#29d3ff' });
       if (youWon) sfx.win();
 

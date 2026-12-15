@@ -1,0 +1,24 @@
+{
+  "id": "./",
+  "name": "Bomb Arena Math Battle",
+  "short_name": "Bomb Arena",
+  "description": "Arcade bomb battle where every bomb needs a correct maths answer. Play against bots or friends online.",
+  "lang": "en",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "any",
+  "theme_color": "#07122b",
+  "background_color": "#03091a",
+  "categories": ["games", "education"],
+  "icons": [
+    { "src": "assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icons/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "assets/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "related_applications": [
+    { "platform": "webapp", "url": "https://abamprompt.github.io/Bomb-Arena/manifest.webmanifest" }
+  ]
+}
