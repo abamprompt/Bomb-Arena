@@ -74,6 +74,15 @@ body.form-open #install-btn { display: none; }
   font: 12px ui-monospace, Menlo, monospace; padding: 8px; word-break: break-all; resize: vertical; user-select: text; -webkit-user-select: text; }
 .panel.lan video { width: 100%; border-radius: 12px; margin-top: 8px; }
 .panel.lan .row { margin-top: 10px; }
+#netbar { position: fixed; z-index: 9; left: 50%; top: max(6px, env(safe-area-inset-top)); transform: translateX(-50%);
+  max-width: min(92vw, 640px); display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-radius: 999px;
+  font: 700 13px/1.25 'Exo 2', system-ui, sans-serif; color: #e8f4ff; background: rgba(8, 20, 48, .88);
+  border: 1.5px solid #34c6ff; box-shadow: 0 4px 18px rgba(0, 0, 0, .35); backdrop-filter: blur(6px); pointer-events: auto; }
+#netbar[hidden] { display: none; }
+#netbar.nb-warn { border-color: #ffd45c; color: #ffe9a8; }
+#netbar.nb-bad { border-color: #ff5c7a; color: #ffc2cd; }
+#netbar.nb-ok { border-color: #22c55e; color: #b6ffd0; }
+#netbar button { font: 800 12px 'Exo 2', system-ui, sans-serif; color: #08142f; background: #ffd45c; border: 0; border-radius: 999px; padding: 6px 12px; cursor: pointer; }
 @media (max-height: 520px) { .panel.lan .qr { width: min(100%, 230px); } .panel.lan { padding: 18px 20px; } }
 .panel .install-logo { display: block; width: 148px; height: 148px; margin: -20px auto -8px; }
 .rotate-auth { width: min(360px, 88vw); margin-top: 8px; }
@@ -4851,12 +4860,31 @@ BA.modules['net/lan.js'] = (() => {
   // match (same MatchController as online); every guest has one DataChannel to the host.
   // Signalling (introducing the phones once) is done by QR code or copy/paste, so it also works
   // without internet. Matches are unranked (nothing is sent to the leaderboard).
+  //
+  // Phase 3 (connection health):
+  //  • both sides ping every second; a quiet link is shown as "weak", a dead one as "lost";
+  //  • a player who drops keeps their seat for GRACE_MS: they rejoin by scanning a new invite
+  //    (a secret rejoin token proves it is the same player);
+  //  • the host cannot be replaced (the match lives on the host phone): if the host goes away,
+  //    guests are told so plainly.
   const { app, displayName } = BA.modules['state.js'];
   const { ROBOTS, ROBOT_INFO } = BA.modules['core/constants.js'];
 
   const STUN = [{ urls: 'stun:stun.l.google.com:19302' }];   // helps when online; LAN works without it (no TURN relay)
   const MAX_PLAYERS = 4;
+  const PING_MS = 1000;        // heartbeat
+  const WEAK_MS = 2500;        // nothing heard for this long: "weak connection"
+  const LOST_MS = 15000;       // nothing heard for this long: the link is dead
+  const HOST_AWAY_LOST_MS = 120000; // host app in the background: wait longer before giving up
+  const GRACE_MS = 30000;      // a dropped player keeps their seat this long
+  const TOKEN_KEY = 'ba_lan_token';
   const rid = (p) => p + Math.random().toString(36).slice(2, 8);
+  const secret = () => { const a = new Uint8Array(12); crypto.getRandomValues(a); return [...a].map((b) => b.toString(16).padStart(2, '0')).join(''); };
+
+  const NO_NETWORK = 'This phone is not connected to any network. Turn on WiFi (or join a phone hotspot) and try again.';
+  const BLOCKED = 'The two phones could not reach each other. This WiFi probably blocks devices from talking to each other ' +
+    '(common on public, hotel, school and office WiFi). Fix: turn on the hotspot on one phone and connect the other phone to it. ' +
+    'Also turn off any VPN.';
 
   // ---------- signalling codes: compressed SDP, shared by QR or copy/paste ----------
   const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -4884,45 +4912,155 @@ BA.modules['net/lan.js'] = (() => {
       pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
     });
   }
+  const candidateCount = (sdp) => (sdp.match(/^a=candidate:/gm) || []).length;
+
+  /** Which path the connection uses: 'lan' (direct, local addresses), 'p2p' (direct via the router's public address), 'relay'. */
+  async function linkPath(pc) {
+    try {
+      const st = await pc.getStats();
+      let pair = null;
+      st.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = st.get(r.selectedCandidatePairId); });
+      if (!pair) st.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
+      const loc = pair && st.get(pair.localCandidateId);
+      if (!loc) return null;
+      return loc.candidateType === 'host' ? 'lan' : loc.candidateType === 'relay' ? 'relay' : 'p2p';
+    } catch { return null; }
+  }
+
+  /** Plain explanation of why a connection attempt failed. */
+  async function diagnose(pc) {
+    try {
+      const st = await pc.getStats();
+      let pairs = 0, ok = 0, local = 0;
+      st.forEach((r) => {
+        if (r.type === 'candidate-pair') { pairs++; if (r.state === 'succeeded') ok++; }
+        if (r.type === 'local-candidate') local++;
+      });
+      if (!local) return NO_NETWORK;
+      if (pairs && !ok) return BLOCKED;
+    } catch { /* fall through */ }
+    return 'Could not connect. Make sure both phones are on the same WiFi (or one is on the other\'s hotspot), then try again. ' + 'If it keeps failing, the WiFi may block phones from talking to each other — use a phone hotspot.';
+  }
+
+  // ---------- connection status bar (HTML, sits above every scene) ----------
+  const netbar = (() => {
+    let el = null, hideT = null;
+    const get = () => {
+      if (el && document.body.contains(el)) return el;
+      el = document.createElement('div');
+      el.id = 'netbar'; el.hidden = true;
+      el.innerHTML = '<span data-k="t"></span><span data-k="b"></span>';
+      document.body.appendChild(el);
+      return el;
+    };
+    /** kind: 'info' | 'warn' | 'bad' | 'ok'; ms: hide after (0 = stay); buttons: [{label, onClick}] */
+    function show(text, { kind = 'info', ms = 0, buttons = [] } = {}) {
+      const b = get();
+      clearTimeout(hideT);
+      b.className = 'nb-' + kind;
+      b.querySelector('[data-k=t]').textContent = text;
+      const box = b.querySelector('[data-k=b]');
+      box.innerHTML = '';
+      for (const btn of buttons) {
+        const x = document.createElement('button');
+        x.type = 'button'; x.textContent = btn.label;
+        x.onclick = (e) => { e.stopPropagation(); btn.onClick(); };
+        box.appendChild(x);
+      }
+      b.hidden = false;
+      if (ms) hideT = setTimeout(hide, ms);
+    }
+    function hide() { clearTimeout(hideT); if (el) el.hidden = true; }
+    return { show, hide };
+  })();
 
   // ---------- transport (follows the transport contract in net/rooms.js) ----------
   class LanTransport {
     constructor() {
-      this.peers = new Map();      // peer id -> { pc, ch }
+      this.peers = new Map();      // peer id -> { id, pc, ch, lastSeen, rtt, path, state }
       this.onMessage = null;       // (msg, from): `from` = the peer the channel belongs to (cannot be faked)
-      this.onPeerLost = null;
+      this.onPeerLost = null;      // (id)
+      this.onPeerState = null;     // (id, 'ok' | 'weak')
       this.snapshotMs = 33;        // LAN carries ~30 snapshots a second
       this.closed = false;
+      this.lostAfter = () => LOST_MS;
+      this.timer = setInterval(() => this.#tick(), 500);
     }
     addPeer(id, pc, ch) {
-      const peer = { pc, ch };
+      const old = this.peers.get(id);
+      if (old && old.pc !== pc) { this.peers.delete(id); try { old.pc.close(); } catch { /* ignore */ } }
+      const peer = { id, pc, ch, lastSeen: performance.now(), lastPing: 0, rtt: null, path: null, state: 'ok' };
       this.peers.set(id, peer);
       ch.onmessage = (e) => {
         if (this.closed) return;
+        peer.lastSeen = performance.now();
         let msg; try { msg = JSON.parse(e.data); } catch { return; }
-        if (msg && typeof msg === 'object') this.onMessage?.(msg, id);
+        if (!msg || typeof msg !== 'object') return;
+        // heartbeat (transport level, never reaches the game)
+        if (msg.t === '_p') { this.#raw(peer, { t: '_q', c: msg.c }); return; }
+        if (msg.t === '_q') { const r = performance.now() - Number(msg.c); if (r >= 0 && r < 60000) peer.rtt = peer.rtt == null ? r : peer.rtt * 0.7 + r * 0.3; return; }
+        this.onMessage?.(msg, peer.id);
       };
-      const lost = () => { if (this.peers.get(id) === peer) { this.peers.delete(id); if (!this.closed) this.onPeerLost?.(id); } };
+      const lost = () => { if (this.peers.get(peer.id) === peer) { this.peers.delete(peer.id); try { pc.close(); } catch { /* ignore */ } if (!this.closed) this.onPeerLost?.(peer.id); } };
       ch.onclose = lost;
       pc.addEventListener('connectionstatechange', () => { if (['failed', 'closed'].includes(pc.connectionState)) lost(); });
+      peer.lost = lost;
+      const pathCheck = () => linkPath(pc).then((p) => { if (p) peer.path = p; });
+      if (ch.readyState === 'open') pathCheck(); else ch.addEventListener('open', pathCheck, { once: true });
+      return peer;
+    }
+    /** A rejoining player's new channel takes over their old id. */
+    rekey(fromId, toId) {
+      const p = this.peers.get(fromId);
+      if (!p || fromId === toId) return;
+      const old = this.peers.get(toId);
+      if (old) { this.peers.delete(toId); try { old.pc.close(); } catch { /* ignore */ } }
+      this.peers.delete(fromId);
+      p.id = toId;
+      this.peers.set(toId, p);
+    }
+    info(id) { const p = this.peers.get(id); return p ? { rtt: p.rtt, path: p.path, state: p.state } : null; }
+    #raw(peer, msg) { if (peer.ch.readyState === 'open') { try { peer.ch.send(JSON.stringify(msg)); } catch { /* going away */ } } }
+    #tick() {
+      if (this.closed) return;
+      const now = performance.now();
+      for (const peer of [...this.peers.values()]) {
+        if (peer.ch.readyState !== 'open') continue;
+        if (now - peer.lastPing >= PING_MS) { peer.lastPing = now; this.#raw(peer, { t: '_p', c: now }); }
+        const quiet = now - peer.lastSeen;
+        if (quiet > this.lostAfter(peer.id)) { peer.lost(); continue; }
+        const st = quiet > WEAK_MS ? 'weak' : 'ok';
+        if (st !== peer.state) { peer.state = st; this.onPeerState?.(peer.id, st); }
+      }
     }
     send(msg) {
       if (this.closed) return;
       const data = JSON.stringify(msg);
       for (const { ch } of this.peers.values()) if (ch.readyState === 'open') { try { ch.send(data); } catch { /* peer going away */ } }
     }
-    sendTo(id, msg) {
-      const p = this.peers.get(id);
-      if (p && p.ch.readyState === 'open') { try { p.ch.send(JSON.stringify(msg)); } catch { /* ignore */ } }
-    }
+    sendTo(id, msg) { const p = this.peers.get(id); if (p) this.#raw(p, msg); }
     drop(id) { const p = this.peers.get(id); if (p) { this.peers.delete(id); try { p.pc.close(); } catch { /* ignore */ } } }
     close() {
       this.closed = true;
+      clearInterval(this.timer);
       for (const { pc } of this.peers.values()) { try { pc.close(); } catch { /* ignore */ } }
       this.peers.clear();
       this.onMessage = null;
     }
   }
+
+  // Guest rejoin token: kept for this browser tab, so a reload can still rejoin the same seat.
+  function guestToken() {
+    try {
+      const s = JSON.parse(sessionStorage.getItem(TOKEN_KEY) || 'null');
+      if (s && s.v && Date.now() - s.at < 20 * 60000) { s.at = Date.now(); sessionStorage.setItem(TOKEN_KEY, JSON.stringify(s)); return s.v; }
+    } catch { /* storage blocked */ }
+    const v = secret();
+    try { sessionStorage.setItem(TOKEN_KEY, JSON.stringify({ v, at: Date.now() })); } catch { /* ignore */ }
+    return v;
+  }
+
+  const pathLabel = (p) => (p === 'lan' ? 'Direct WiFi' : p === 'p2p' ? 'Direct (via router)' : p === 'relay' ? 'Relay' : 'Connecting');
 
   // ---------- lobby (follows the lobby contract) ----------
   class LanLobby {
@@ -4931,6 +5069,7 @@ BA.modules['net/lan.js'] = (() => {
       this.isHost = isHost;
       this.myId = isHost ? rid('h') : null;      // guests get their id from the host
       this.hostId = isHost ? this.myId : null;
+      this.token = isHost ? null : guestToken();
       this.code = null;
       this.isPrivate = true;
       this.leaveTo = 'Character';
@@ -4940,40 +5079,72 @@ BA.modules['net/lan.js'] = (() => {
       this.match = null;
       this.ctl = null;
       this.dropTimers = new Map();
+      this.hostAway = false;
+      this.hostLost = false;
+      this.left = false;
       this.onChange = () => {};
       this.onStart = () => {};
       this.onClosed = () => {};
       this.transport = new LanTransport();
       this.transport.onMessage = (msg, from) => this.#handle(msg, from);
       this.transport.onPeerLost = (id) => this.#peerLost(id);
+      this.transport.onPeerState = (id, st) => this.#peerState(id, st);
+      this.transport.lostAfter = () => (!this.isHost && this.hostAway ? HOST_AWAY_LOST_MS : LOST_MS);
       this.net = { send: (msg) => this.transport.send(msg), onMessage: null, snapshotMs: this.transport.snapshotMs };
       this.joined = null;                        // guest: resolves when the host has accepted us
+      this.#inviteWaiters = new Map();
+      if (isHost) {
+        // Tell guests when the host app goes to the background (Android pauses the game there).
+        this.#vis = () => { if (!this.transport.closed) this.transport.send({ t: 'hs', away: document.hidden ? 1 : 0 }); };
+        document.addEventListener('visibilitychange', this.#vis);
+      }
     }
+    #vis = null;
+    #inviteWaiters;
 
     statusLine() {
-      const n = this.members.filter((m) => !m.isBot).length;
-      return this.isHost ? `LOCAL WIFI • Host • ${n} player${n === 1 ? '' : 's'}` : 'LOCAL WIFI • Connected to host';
+      if (this.isHost) {
+        const n = this.members.filter((m) => !m.isBot).length;
+        const lost = this.members.filter((m) => m.away).length;
+        return `LOCAL WIFI • Host • ${n} player${n === 1 ? '' : 's'}${lost ? ` • ${lost} reconnecting` : ''}`;
+      }
+      const i = this.transport.info('host');
+      if (!i) return 'LOCAL WIFI • Not connected';
+      return `LOCAL WIFI • ${pathLabel(i.path)}${i.rtt != null ? ` • ${Math.round(i.rtt)} ms` : ''}`;
     }
+    /** Link quality to one player (host) or to the host (guest), for the HUD and lobby. */
+    linkInfo(id = 'host') { return this.transport.info(this.isHost ? id : 'host'); }
 
-    // ----- host: one invite = one new phone -----
+    // ----- host: one invite = one new (or returning) phone -----
     async createInvite() {
       if (!this.isHost) throw new Error('Only the host can invite.');
-      if (this.members.length >= MAX_PLAYERS) throw new Error('The room is full (4 players).');
+      const away = this.members.some((m) => m.away);
+      if (this.match && !away) throw new Error('A match is running. New players can join after it ends.');
+      if (this.members.length >= MAX_PLAYERS && !away) throw new Error('The room is full (4 players).');
       const pc = new RTCPeerConnection({ iceServers: STUN });
       const ch = pc.createDataChannel('ba', { ordered: true });   // reliable: events and results must not be lost
       const peerId = rid('p');
+      let resolveJoin, rejectJoin;
+      const joined = new Promise((res, rej) => { resolveJoin = res; rejectJoin = rej; });
+      joined.catch(() => {});
+      this.#inviteWaiters.set(peerId, { resolve: resolveJoin, reject: rejectJoin });
       ch.onopen = () => {
         if (this.transport.closed) return;
         this.transport.addPeer(peerId, pc, ch);
         this.transport.sendTo(peerId, { t: 'hi?' });
       };
+      pc.addEventListener('connectionstatechange', async () => {
+        if (pc.connectionState === 'failed') rejectJoin(new Error(await diagnose(pc)));
+      });
       await pc.setLocalDescription(await pc.createOffer());
       await waitIce(pc);
+      if (!candidateCount(pc.localDescription.sdp)) { try { pc.close(); } catch { /* ignore */ } throw new Error(NO_NETWORK); }
       const code = await pack({ t: 'o', sdp: pc.localDescription.sdp });
       let answered = false;
       return {
         code,
         pc,
+        joined,                                   // resolves with the player's name once they are in the room
         accept: async (answerCode) => {
           if (answered) return;
           const d = await unpack(answerCode);
@@ -4981,68 +5152,86 @@ BA.modules['net/lan.js'] = (() => {
           await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp });
           answered = true;
         },
-        cancel: () => { if (!this.transport.peers.has(peerId)) try { pc.close(); } catch { /* ignore */ } },
+        diagnose: () => diagnose(pc),
+        cancel: () => {
+          this.#inviteWaiters.delete(peerId);
+          if (!this.transport.peers.has(peerId) && ![...this.transport.peers.values()].some((p) => p.pc === pc)) try { pc.close(); } catch { /* ignore */ }
+        },
         peerId,
       };
     }
 
-    // ----- guest: answer the host's code -----
+    // ----- guest: answer the host's code (also used to reconnect) -----
     async acceptInvite(offerCode) {
       const d = await unpack(offerCode);
       if (d.t !== 'o') throw new Error('This is not a host code. Use the code shown on the host phone.');
+      if (this.left) throw new Error('This room was closed.');
       const pc = new RTCPeerConnection({ iceServers: STUN });
       this.joined = new Promise((resolve, reject) => { this.#joinOk = resolve; this.#joinFail = reject; });
+      this.joined.catch(() => {});
       pc.ondatachannel = (e) => this.transport.addPeer('host', pc, e.channel);   // listen at once: no message is missed
-      pc.addEventListener('connectionstatechange', () => {
-        if (pc.connectionState === 'failed') this.#joinFail?.(new Error('Could not connect. This WiFi may block phones from talking to each other — try a phone hotspot.'));
+      pc.addEventListener('connectionstatechange', async () => {
+        if (pc.connectionState === 'failed') this.#joinFail?.(new Error(await diagnose(pc)));
       });
       await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
       await pc.setLocalDescription(await pc.createAnswer());
       await waitIce(pc);
+      if (!candidateCount(pc.localDescription.sdp)) { try { pc.close(); } catch { /* ignore */ } throw new Error(NO_NETWORK); }
       return pack({ t: 'a', sdp: pc.localDescription.sdp });
     }
     #joinOk = null;
     #joinFail = null;
 
     // ----- messages -----
+    #publicMembers() {
+      // the rejoin tokens never leave the host
+      return this.members.map((m) => ({ id: m.id, name: m.name, robot: m.robot, ready: !!m.ready, isBot: !!m.isBot, away: !!m.away }));
+    }
     #broadcastLobby() {
       if (!this.isHost) return;
-      this.transport.send({ t: 'lobby', members: this.members, difficulty: this.difficulty });
+      this.transport.send({ t: 'lobby', members: this.#publicMembers(), difficulty: this.difficulty, playing: this.match ? this.match.seed : 0 });
       this.onChange();
+    }
+    #note(text, kind = 'info', toGuests = true) {
+      if (toGuests) this.transport.send({ t: 'note', text, kind });
+      this.#showNote(text, kind);
+    }
+    #showNote(text, kind) {
+      const buttons = [];
+      if (this.isHost && this.match && this.members.some((m) => m.away)) {
+        buttons.push({ label: 'INVITE', onClick: () => BA.modules['net/lanUI.js'].openHostInvite(this, null) });
+      }
+      netbar.show(String(text).slice(0, 140), { kind, ms: buttons.length ? 0 : 3500, buttons });
     }
 
     #handle(msg, from) {
       if (this.isHost) {
         // From guests the host accepts only: hello, ready, and match inputs (checked again by the match).
-        if (msg.t === 'hello') {
-          if (this.members.some((m) => m.id === from)) return;
-          if (this.match || this.members.length >= MAX_PLAYERS) { this.transport.sendTo(from, { t: 'full' }); this.transport.drop(from); return; }
-          const used = new Set(this.members.map((m) => m.robot));
-          const robot = ROBOTS.includes(msg.robot) && !used.has(msg.robot) ? msg.robot : ROBOTS.find((r) => !used.has(r));
-          const name = String(msg.name || 'Player').replace(/[^\w .-]/g, '').slice(0, 16) || 'Player';
-          this.members.push({ id: from, name, robot, ready: false });
-          this.transport.sendTo(from, { t: 'welcome', id: from, hostId: this.myId });
-          this.#broadcastLobby();
-          return;
-        }
+        if (msg.t === 'hello') { this.#hello(msg, from); return; }
         if (msg.t === 'ready') {
           const m = this.members.find((x) => x.id === from);
           if (m && !this.match) { m.ready = !!msg.v; this.#broadcastLobby(); }
           return;
         }
         if (msg.t === 'in' || msg.t === 'bomb' || msg.t === 'ans') this.net.onMessage?.(msg, from);
+        else if (msg.t === 'bye') this.#bye(from);
         return;                      // anything else from a guest (start, snap, lobby…) is ignored
       }
       // Guest: the only peer is the host, so every message here comes from the host.
-      if (msg.t === 'hi?') { this.transport.sendTo('host', { t: 'hello', name: displayName(), robot: app.robot }); return; }
-      if (msg.t === 'welcome') { this.myId = msg.id; this.hostId = msg.hostId; return; }
-      if (msg.t === 'full') { this.#joinFail?.(new Error('The room is full or the match has already started.')); return; }
+      if (msg.t === 'hi?') { this.transport.sendTo('host', { t: 'hello', name: displayName(), robot: app.robot, token: this.token }); return; }
+      if (msg.t === 'welcome') {
+        this.myId = msg.id; this.hostId = msg.hostId;
+        if (this.hostLost) { this.hostLost = false; netbar.show('Reconnected ✓', { kind: 'ok', ms: 2500 }); }
+        return;
+      }
+      if (msg.t === 'full') { this.#joinFail?.(new Error(msg.why || 'The room is full or the match has already started.')); return; }
       if (msg.t === 'lobby') {
         this.members = Array.isArray(msg.members) ? msg.members.slice(0, MAX_PLAYERS) : [];
         this.difficulty = msg.difficulty || this.difficulty;
         const me = this.members.find((m) => m.id === this.myId);
         if (me) this.ready = !!me.ready;
-        if (this.myId && me) this.#joinOk?.();
+        this.hostPlaying = msg.playing || 0;
+        if (this.myId && me) { this.joinedOnce = true; this.#joinOk?.(); }
         this.onChange();
         return;
       }
@@ -5052,38 +5241,128 @@ BA.modules['net/lan.js'] = (() => {
         this.onStart(msg.match);
         return;
       }
-      if (msg.t === 'closed') { this.onClosed('The host closed the room.'); return; }
+      if (msg.t === 'hs') {
+        this.hostAway = !!msg.away;
+        if (this.hostAway) netbar.show('The host\'s game is in the background. Waiting for the host to come back…', { kind: 'warn' });
+        else netbar.show('The host is back ✓', { kind: 'ok', ms: 2000 });
+        return;
+      }
+      if (msg.t === 'note') { if (typeof msg.text === 'string') this.#showNote(msg.text, ['ok', 'warn', 'bad'].includes(msg.kind) ? msg.kind : 'info'); return; }
+      if (msg.t === 'closed') { this.left = true; netbar.hide(); this.onClosed('The host closed the room.'); return; }
       this.net.onMessage?.(msg, this.hostId);   // snapshots and other match traffic
+    }
+
+    #hello(msg, from) {
+      const tok = typeof msg.token === 'string' ? msg.token.slice(0, 64) : '';
+      const back = tok && this.members.find((m) => !m.isBot && m.token === tok);
+      const waiter = this.#inviteWaiters.get(from);
+      this.#inviteWaiters.delete(from);
+      if (back) {
+        // Same player coming back (new connection, same seat).
+        this.transport.rekey(from, back.id);
+        clearTimeout(this.dropTimers.get(back.id)); this.dropTimers.delete(back.id);
+        back.away = null;
+        this.transport.sendTo(back.id, { t: 'welcome', id: back.id, hostId: this.myId, rejoin: 1 });
+        this.#broadcastLobby();
+        if (this.match) {
+          this.transport.sendTo(back.id, { t: 'start', match: this.match });
+          const sync = this.ctl?.resync?.(back.id);
+          if (sync) this.transport.sendTo(back.id, sync);
+        }
+        this.#note(`${back.name} reconnected ✓`, 'ok');
+        waiter?.resolve(back.name);
+        return;
+      }
+      if (this.members.some((m) => m.id === from)) return;
+      const humanSeats = this.members.length;
+      if (this.match || humanSeats >= MAX_PLAYERS) {
+        const why = this.match ? 'A match is running. Wait for it to end, then ask the host to invite you again.' : 'The room is full (4 players).';
+        this.transport.sendTo(from, { t: 'full', why });
+        waiter?.reject(new Error(this.match ? 'This phone is not in the running match, so it cannot join now.' : why));
+        setTimeout(() => this.transport.drop(from), 300);
+        return;
+      }
+      const used = new Set(this.members.map((m) => m.robot));
+      const robot = ROBOTS.includes(msg.robot) && !used.has(msg.robot) ? msg.robot : ROBOTS.find((r) => !used.has(r));
+      const name = String(msg.name || 'Player').replace(/[^\w .-]/g, '').slice(0, 16) || 'Player';
+      this.members.push({ id: from, name, robot, ready: false, token: tok || null });
+      this.transport.sendTo(from, { t: 'welcome', id: from, hostId: this.myId });
+      this.#broadcastLobby();
+      waiter?.resolve(name);
+    }
+
+    #bye(id) {
+      // a guest left on purpose: no waiting for a reconnect
+      const m = this.members.find((x) => x.id === id);
+      this.transport.drop(id);
+      if (!m || m.isBot) return;
+      clearTimeout(this.dropTimers.get(id)); this.dropTimers.delete(id);
+      if (this.match && this.ctl) { m.away = Date.now(); this.ctl.playerLeft(id); this.ctl.sim.forfeit(id); }
+      else this.members = this.members.filter((x) => x !== m);
+      this.#broadcastLobby();
+      this.#note(`${m.name} left the ${this.match ? 'match' : 'room'}.`, 'info');
+    }
+
+    #peerState(id, st) {
+      if (this.isHost) {
+        const m = this.members.find((x) => x.id === id);
+        if (m && this.match) this.#showNote(st === 'weak' ? `${m.name}: weak connection…` : `${m.name}: connection OK`, st === 'weak' ? 'warn' : 'ok');
+        return;
+      }
+      if (this.hostAway || this.hostLost) return;
+      if (st === 'weak') netbar.show('Weak connection to the host. Trying to recover…', { kind: 'warn' });
+      else netbar.show('Connection OK', { kind: 'ok', ms: 1500 });
     }
 
     #peerLost(id) {
       if (this.isHost) {
+        const m = this.members.find((x) => x.id === id);
+        if (!m || m.isBot) return;
+        m.away = Date.now();
+        clearTimeout(this.dropTimers.get(id));
+        const secs = Math.round(GRACE_MS / 1000);
         if (this.match && this.ctl) {
           this.ctl.playerLeft(id);
-          this.dropTimers.set(id, setTimeout(() => this.ctl?.sim.forfeit(id), 15000));
-          return;
+          this.dropTimers.set(id, setTimeout(() => {
+            this.dropTimers.delete(id);
+            if (!m.away) return;
+            this.ctl?.sim.forfeit(id);
+            this.#note(`${m.name} did not come back and is out.`, 'bad');
+          }, GRACE_MS));
+          this.#note(`${m.name} lost connection. Their seat is kept for ${secs} s — tap INVITE so they can scan again.`, 'warn');
+        } else {
+          this.dropTimers.set(id, setTimeout(() => {
+            this.dropTimers.delete(id);
+            if (!m.away) return;
+            this.members = this.members.filter((x) => x !== m);
+            this.#broadcastLobby();
+            this.#note(`${m.name} left the room.`, 'info');
+          }, GRACE_MS));
+          this.#note(`${m.name} lost connection. Seat kept for ${secs} s.`, 'warn');
         }
-        this.members = this.members.filter((m) => m.id !== id);
         this.#broadcastLobby();
         return;
       }
       // guest lost the host
-      if (this.match && this.ctl) { this.ctl.ended = true; this.onClosed('The host disconnected. The match was cancelled.'); }
-      else this.onClosed('Lost the connection to the host.');
+      if (this.left) return;
+      if (!this.joinedOnce) { this.#joinFail?.(new Error('The host phone closed the connection.')); return; }
+      this.hostLost = true;
+      netbar.hide();
+      BA.modules['net/lanUI.js'].openHostLost(this);
     }
 
     // ----- lobby contract -----
     slots() {
       const out = this.members.slice(0, MAX_PLAYERS).map((m) => ({
-        id: m.id, name: m.name, robot: m.robot, isBot: !!m.isBot,
-        ready: !!m.ready || !!m.isBot || m.id === this.hostId, isYou: m.id === this.myId, isHost: m.id === this.hostId,
+        id: m.id, name: m.away ? `${m.name} (lost)` : m.name, robot: m.robot, isBot: !!m.isBot,
+        ready: (!!m.ready || !!m.isBot || m.id === this.hostId) && !m.away, isYou: m.id === this.myId, isHost: m.id === this.hostId,
       }));
       while (out.length < MAX_PLAYERS) out.push(null);
       return out;
     }
     canStart() {
       const ps = this.members;
-      return this.isHost && ps.length >= 2 && ps.every((m) => m.isBot || m.id === this.myId || m.ready);
+      return this.isHost && ps.length >= 2 && ps.every((m) => !m.away && (m.isBot || m.id === this.myId || m.ready));
     }
     toggleReady() {
       if (this.isHost) return;
@@ -5111,6 +5390,7 @@ BA.modules['net/lan.js'] = (() => {
       const players = this.members.slice(0, MAX_PLAYERS).map((m) => ({ id: m.id, name: m.name, robot: m.robot, isBot: !!m.isBot }));
       this.match = { seed: (Math.random() * 2 ** 32) >>> 0, difficulty: this.difficulty, players, startAt: Date.now() + 3500, roomId: 'lan', lan: true };
       this.transport.send({ t: 'start', match: this.match });
+      this.#broadcastLobby();
       this.onStart(this.match);
     }
     attachMatch(ctl) { this.ctl = ctl; }
@@ -5125,10 +5405,11 @@ BA.modules['net/lan.js'] = (() => {
       this.match = null;
       this.ctl = null;
       if (this.isHost) {
-        // players who left during the match leave the room now
-        this.members = this.members.filter((m) => m.isBot || m.id === this.myId || this.transport.peers.has(m.id));
+        // players who are still disconnected when the match ends leave the room now
+        this.members = this.members.filter((m) => m.isBot || m.id === this.myId || (this.transport.peers.has(m.id) && !m.away));
         for (const m of this.members) if (!m.isBot && m.id !== this.myId) m.ready = false;
         this.#broadcastLobby();
+        netbar.hide();
       } else {
         this.ready = false;
       }
@@ -5138,29 +5419,46 @@ BA.modules['net/lan.js'] = (() => {
     leaveMatch() { this.leave(); }
     leave() {
       if (this.transport.closed) return;
+      this.left = true;
+      netbar.hide();
+      if (this.#vis) document.removeEventListener('visibilitychange', this.#vis);
+      for (const t of this.dropTimers.values()) clearTimeout(t);
       if (this.isHost) this.transport.send({ t: 'closed' });
+      else this.transport.sendTo('host', { t: 'bye' });
+      if (!this.isHost) try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
       setTimeout(() => this.transport.close(), 150);   // let the goodbye go out first
     }
     invite(scene) { BA.modules['net/lanUI.js'].openHostInvite(this, scene); }
   }
 
-  return { LanLobby, LanTransport, pack, unpack };
+  return { LanLobby, LanTransport, pack, unpack, netbar, diagnose, GRACE_MS };
 })();
 
 // ===================================================================================
 // LOCAL WIFI: connection screens (HTML overlay: works in portrait, real text inputs, camera)
 // ===================================================================================
 BA.modules['net/lanUI.js'] = (() => {
-  const { LanLobby } = BA.modules['net/lan.js'];
+  const { LanLobby, netbar, GRACE_MS } = BA.modules['net/lan.js'];
   const ov = () => document.getElementById('overlay');
+  const game = () => window.__baGame;
 
   function panel(html) {
     const root = ov();
+    stopScan();
     root.innerHTML = `<div class="panel lan">${html}</div>`;
     root.hidden = false;
     return root.firstElementChild;
   }
   function close() { const r = ov(); r.hidden = true; r.innerHTML = ''; stopScan(); }
+
+  /** Leave whatever is on screen and open a scene (works from HTML buttons, no scene needed). */
+  function goScene(key, data) {
+    const sm = game()?.scene; if (!sm) return;
+    for (const s of sm.getScenes(false)) { const k = s.sys.settings.key; if (k !== key && (sm.isActive(k) || sm.isPaused(k) || sm.isSleeping(k))) sm.stop(k); }
+    if (sm.isActive(key)) sm.stop(key);
+    sm.start(key, data);
+  }
+  const gameRunning = () => { const sm = game()?.scene; return !!sm && (sm.isActive('Game') || sm.isPaused('Game')); };
 
   function qrSvg(text) {
     try {
@@ -5215,15 +5513,16 @@ BA.modules['net/lanUI.js'] = (() => {
       // short pause: the finger lifting off this button must not land on the new lobby screen
       setTimeout(() => scene.scene.start('Lobby', { lobby }), 250);
     };
-    p.querySelector('[data-a=join]').onclick = () => openJoin(scene);
+    p.querySelector('[data-a=join]').onclick = () => openJoin();
   }
 
-  // ---------- guest ----------
-  function openJoin(scene) {
-    const lobby = new LanLobby({ isHost: false });
+  // ---------- guest: join, or reconnect with the same lobby (same seat) ----------
+  function openJoin(_scene, existing = null) {
+    const lobby = existing || new LanLobby({ isHost: false });
+    const again = !!existing;
     const p = panel(`
-      <h2>JOIN ROOM</h2>
-      <p class="sub"><b>1.</b> On the host phone, the host taps <b>INVITE PLAYER</b>. Scan its QR code, or paste its code.</p>
+      <h2>${again ? 'RECONNECT' : 'JOIN ROOM'}</h2>
+      <p class="sub"><b>1.</b> On the host phone, the host taps <b>${again ? 'INVITE' : 'INVITE PLAYER'}</b>. Scan its QR code, or paste its code.</p>
       <textarea class="code" data-k="offer" placeholder="Host code (starts with BA1.)"></textarea>
       <video data-k="video" playsinline muted hidden></video>
       <div class="row"><button class="btn alt" data-a="scan" type="button">SCAN QR</button><button class="btn" data-a="answer" type="button">NEXT</button></div>
@@ -5234,11 +5533,15 @@ BA.modules['net/lanUI.js'] = (() => {
         <div class="row"><button class="btn alt" data-a="copy" type="button">COPY</button><button class="btn alt" data-a="share" type="button">SHARE…</button></div>
       </div>
       <div class="msg" data-k="msg"></div>
-      <div class="row"><button class="btn alt" data-a="cancel" type="button">CANCEL</button></div>`);
+      <div class="row"><button class="btn alt" data-a="cancel" type="button">${again ? 'BACK' : 'CANCEL'}</button></div>`);
     const q = (k) => p.querySelector(`[data-k=${k}]`);
     const msg = (t, cls = '') => { const m = q('msg'); m.className = 'msg ' + cls; m.textContent = t; };
     let done = false;
-    p.querySelector('[data-a=cancel]').onclick = () => { done = true; lobby.leave(); close(); };
+    p.querySelector('[data-a=cancel]').onclick = () => {
+      done = true;
+      if (again) { openHostLost(lobby); return; }
+      lobby.leave(); close();
+    };
     p.querySelector('[data-a=scan]').onclick = () => scan(q('video'), (c) => { q('offer').value = c; p.querySelector('[data-a=answer]').click(); }, (e) => msg(e, 'err'));
     p.querySelector('[data-a=copy]').onclick = (e) => copy(q('answer').value, e.target);
     p.querySelector('[data-a=share]').onclick = (e) => share(q('answer').value, e.target);
@@ -5251,18 +5554,43 @@ BA.modules['net/lanUI.js'] = (() => {
         msg('Waiting for the host to scan your code…');
         await lobby.joined;
         if (done) return;
-        msg('Connected!', 'ok');
-        setTimeout(() => { close(); scene.scene.start('Lobby', { lobby }); }, 250);
+        msg(again ? 'Reconnected!' : 'Connected!', 'ok');
+        setTimeout(() => { close(); afterJoin(lobby); }, 250);
       } catch (err) { btn.disabled = false; msg(err.message || String(err), 'err'); }
     };
   }
 
-  // ---------- host: invite one phone at a time ----------
-  async function openHostInvite(lobby, scene) {
-    if (!lobby.isHost) { BA.modules['ui/widgets.js'].toast(scene, 'Only the host can invite players.', '#ffd45c'); return; }
+  function afterJoin(lobby) {
+    // Back in the running match on the same screen: snapshots simply continue.
+    if (lobby.hostPlaying && lobby.match && lobby.match.seed === lobby.hostPlaying && gameRunning()) return;
+    // The match ended while we were away (or we are in the room): go to the room screen.
+    // If a match is running there, the room screen starts it at once.
+    if (!lobby.hostPlaying && lobby.match) lobby.backToRoom();
+    goScene('Lobby', { lobby });
+  }
+
+  // ---------- guest: the host phone stopped answering ----------
+  function openHostLost(lobby) {
+    const secs = Math.round(GRACE_MS / 1000);
     const p = panel(`
-      <h2>INVITE PLAYER</h2>
-      <p class="sub"><b>1.</b> On the other phone: <b>LOCAL WIFI → JOIN ROOM</b>, then scan this QR code (or paste the code).</p>
+      <h2>CONNECTION LOST</h2>
+      <p class="sub">This phone lost the connection to the host phone.</p>
+      <p class="sub">If the host's game is still open, the host taps <b>INVITE</b>, then you tap <b>RECONNECT</b> and scan.
+      ${lobby.match ? `During a match your seat is kept for about ${secs} seconds.` : ''}</p>
+      <p class="sub">If the host closed the game or left the WiFi, the room is gone: tap <b>LEAVE</b>.</p>
+      <div class="row"><button class="btn" data-a="re" type="button">RECONNECT</button><button class="btn alt" data-a="leave" type="button">LEAVE</button></div>`);
+    p.querySelector('[data-a=re]').onclick = () => openJoin(null, lobby);
+    p.querySelector('[data-a=leave]').onclick = () => { lobby.leave(); close(); goScene('Character'); };
+  }
+
+  // ---------- host: invite one phone at a time (new player, or a player who dropped) ----------
+  async function openHostInvite(lobby, scene) {
+    if (!lobby.isHost) { if (scene) BA.modules['ui/widgets.js'].toast(scene, 'Only the host can invite players.', '#ffd45c'); return; }
+    const rejoin = !!lobby.match;
+    const p = panel(`
+      <h2>${rejoin ? 'REJOIN PLAYER' : 'INVITE PLAYER'}</h2>
+      <p class="sub"><b>1.</b> ${rejoin ? 'On the phone that lost connection: tap <b>RECONNECT</b>, then scan this QR code.'
+        : 'On the other phone: <b>LOCAL WIFI → JOIN ROOM</b>, then scan this QR code (or paste the code).'}</p>
       <div class="qr" data-k="qr"><p class="sub">Preparing…</p></div>
       <textarea class="code" data-k="offer" readonly></textarea>
       <div class="row"><button class="btn alt" data-a="copy" type="button">COPY</button><button class="btn alt" data-a="share" type="button">SHARE…</button></div>
@@ -5279,33 +5607,29 @@ BA.modules['net/lanUI.js'] = (() => {
     p.querySelector('[data-a=copy]').onclick = (e) => copy(q('offer').value, e.target);
     p.querySelector('[data-a=share]').onclick = (e) => share(q('offer').value, e.target);
     p.querySelector('[data-a=scan]').onclick = () => scan(q('video'), (c) => { q('answer').value = c; p.querySelector('[data-a=connect]').click(); }, (e) => msg(e, 'err'));
-    const before = lobby.members.length;
     p.querySelector('[data-a=connect]').onclick = async (e) => {
       const btn = e.target;
       if (!inv) return;
       btn.disabled = true; msg('Connecting…');
       try {
         await inv.accept(q('answer').value);
-        const t0 = Date.now();
-        await new Promise((res, rej) => {
-          const iv = setInterval(() => {
-            if (lobby.members.length > before) { clearInterval(iv); res(); }
-            else if (['failed', 'closed'].includes(inv.pc.connectionState)) { clearInterval(iv); rej(new Error('Could not connect. This WiFi may block phones from talking to each other — try a phone hotspot.')); }
-            else if (Date.now() - t0 > 20000) { clearInterval(iv); rej(new Error('Timed out. Make sure both phones are on the same WiFi, then try again.')); }
-          }, 150);
-        });
-        msg('Player connected ✓', 'ok');
-        setTimeout(() => { close(); }, 700);
+        let timer;
+        const name = await Promise.race([
+          inv.joined,
+          new Promise((_, rej) => { timer = setTimeout(async () => rej(new Error('Timed out. ' + await inv.diagnose())), 20000); }),
+        ]).finally(() => clearTimeout(timer));
+        msg(`${name} connected ✓`, 'ok');
+        setTimeout(() => { if (ov().contains(p)) close(); }, 700);
       } catch (err) { btn.disabled = false; msg(err.message || String(err), 'err'); }
     };
     try {
       inv = await lobby.createInvite();
-      if (ov().hidden) { inv.cancel(); return; }
+      if (!ov().contains(p)) { inv.cancel(); return; }
       q('offer').value = inv.code; q('qr').innerHTML = qrSvg(inv.code) || '<p class="sub">QR not available — use COPY.</p>';
     } catch (err) { msg(err.message || String(err), 'err'); }
   }
 
-  return { openLanMenu, openJoin, openHostInvite, closeOverlay: close };
+  return { openLanMenu, openJoin, openHostInvite, openHostLost, closeOverlay: close, netbar };
 })();
 
 // ===================================================================================
@@ -5396,6 +5720,14 @@ BA.modules['game/MatchController.js'] = (() => {
         if (msg.e?.length) this.pendingEvents.push(...msg.e);
         if (msg.s.over && !this.ended) this.pendingEvents.push({ type: 'gameOver', winnerId: msg.s.w });
       }
+    }
+
+    /** Host: full state (plus their open math question) for a player who reconnects. */
+    resync(id) {
+      if (this.role !== 'host') return null;
+      const p = this.sim.player(id);
+      const e = p && p.challenge ? [{ type: 'mathOpen', id, challenge: BA.modules['core/managers/MathChallengeManager.js'].publicChallenge(p.challenge) || null }] : [];
+      return { t: 'snap', s: this.sim.snapshot(), e: e.filter((x) => x.challenge) };
     }
 
     /** Called by the network layer when a player drops (host only). */
@@ -6159,6 +6491,10 @@ BA.modules['scenes/LobbyScene.js'] = (() => {
       this.model.onChange = () => this.refresh();
       if (!this.practice) {
         this.model.onStart = (match) => this.launch(match);
+        // LOCAL WIFI guest who reconnected while a match is running: go straight back in.
+        if (this.model.isLan && !this.model.isHost && this.model.match && this.model.hostPlaying === this.model.match.seed) {
+          const m = this.model.match; this.time.delayedCall(60, () => { if (this.model?.match === m) this.launch(m); });
+        }
         const room = this.model;   // this scene object is reused later, so remember which room this is
         this.model.onClosed = (why) => {
           const msg = why || 'Room closed';

@@ -56,5 +56,17 @@ Transport  (moves messages, proves who sent them)
     owner, so a guest cannot speak for another player, start a match or send snapshots/results.
   - LAN matches are not ranked and never touch Supabase.
   - Tested in two headless browsers on one machine. Real two-phone test still required.
-* Phase 3 — reconnect after a WiFi drop, host-leave handling, clearer messages when the
-  network blocks peer connections (client isolation): planned.
+* Phase 3 — connection health: done.
+  - Heartbeat every 1 s on both sides. Quiet for 2.5 s = "weak connection" bar; quiet for 15 s
+    (or the WebRTC link fails/closes) = lost. Host in the background: guests are told, and wait 120 s.
+  - A dropped player keeps their seat for 30 s (lobby and match). The host taps INVITE in the
+    status bar, the player taps RECONNECT and scans: same seat, same robot, state resent in full
+    (including an open maths question). A page reload can also rejoin: the secret rejoin token
+    is kept in sessionStorage for 20 min and never sent to other guests.
+  - A phone without the right token cannot take a seat during a match.
+  - Leaving on purpose sends 'bye': no waiting, the player is removed (or out of the match) at once.
+  - The host cannot be replaced: the match only exists on the host phone. If the host goes away,
+    guests see CONNECTION LOST with RECONNECT / LEAVE.
+  - Clear setup errors: no network on this phone; phones cannot reach each other (WiFi client
+    isolation → use a phone hotspot, turn off VPN).
+  - Lobby shows the link type (Direct WiFi / Direct via router) and the ping.
