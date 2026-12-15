@@ -60,28 +60,6 @@ create policy "ba room members send" on realtime.messages
 -- Then in the dashboard: Realtime -> Settings -> turn OFF "Allow public access",
 -- so channels can only be used as private channels.
 
--- 4. Close ghost rooms (optional but recommended) -------------------------------------
--- The game already cleans up when a tab is closed, but a phone that dies or loses signal
--- cannot. This closes waiting rooms older than 30 minutes and removes their members.
-create or replace function public.ba_close_stale_rooms()
-returns void
-language sql
-security definer
-set search_path = public
-as $$
-  delete from public.ba_room_players rp
-  using public.ba_rooms r
-  where rp.room_id = r.id
-    and r.status in ('waiting', 'closed')
-    and r.created_at < now() - interval '30 minutes';
-
-  update public.ba_rooms
-  set status = 'closed'
-  where status = 'waiting'
-    and created_at < now() - interval '30 minutes';
-$$;
-
-revoke all on function public.ba_close_stale_rooms() from public, anon, authenticated;
-
--- Run it every 10 minutes (needs the pg_cron extension: Database -> Extensions -> pg_cron):
--- select cron.schedule('ba-close-stale-rooms', '*/10 * * * *', 'select public.ba_close_stale_rooms()');
+-- 4. Ghost rooms ------------------------------------------------------------------------
+-- The clean-up function is now in docs/supabase-fix-schema.sql (it uses the status values
+-- this database allows: waiting, playing, finished, cancelled). Run that file after this one.

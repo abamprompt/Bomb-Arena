@@ -398,11 +398,25 @@ async function baSignUp({ supabase, username, email, password }) {
  * Login with username + password through the ba-username-login Edge Function.
  */
 async function baSignInWithUsername({ supabase, username, password }) {
+  const cleanUsername = String(username || "").trim();
   const { data, error } = await supabase.functions.invoke("ba-username-login", {
-    body: { username: String(username || "").trim(), password }
+    body: { username: cleanUsername, password }
   });
 
-  if (error) throw error;
+  if (error) {
+    // Edge Function not deployed (404) or unreachable: fall back to the database helper
+    // ba_get_email_for_username + a normal email/password sign-in.
+    const status = error.context && error.context.status;
+    const missing = status === 404 || error.name === "FunctionsFetchError" || error.name === "FunctionsRelayError";
+    if (!missing) throw error;
+    const { data: email, error: rpcError } = await supabase.rpc("ba_get_email_for_username", { p_username: cleanUsername });
+    if (rpcError) throw rpcError;
+    const addr = typeof email === "string" ? email : (email && (email.email || email[0]?.email || email[0]));
+    if (!addr) throw new Error("Username atau password salah.");
+    const { data: signed, error: signError } = await supabase.auth.signInWithPassword({ email: addr, password });
+    if (signError) throw new Error("Username atau password salah.");
+    return signed;
+  }
   if (!data?.access_token || !data?.refresh_token) {
     throw new Error(data?.error || "Login gagal.");
   }
@@ -2025,7 +2039,7 @@ BA.modules['net/rooms.js'] = (() => {
     stats: 'ba_player_stats',
     results: 'ba_match_results',
     col: {
-      room: { id: 'id', code: 'code', host: 'host_id', private: 'is_private', difficulty: 'difficulty', status: 'status', created: 'created_at' },
+      room: { id: 'id', code: 'room_code', host: 'host_player_id', visibility: 'visibility', difficulty: 'difficulty', status: 'status', created: 'created_at', updated: 'updated_at' },
       member: { room: 'room_id', player: 'player_id', robot: 'robot', ready: 'is_ready', slot: 'slot', key: 'pubkey' },
       player: { id: 'id', username: 'username' },
       stats: { player: 'player_id', matches: 'matches_played', wins: 'wins', losses: 'losses', points: 'ranking_points', robot: 'favorite_robot' },
@@ -2033,7 +2047,9 @@ BA.modules['net/rooms.js'] = (() => {
     submitFn: 'ba_submit_match_result',
   };
   const C = SCHEMA.col;
-  const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion
+  const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion (database: ^[A-Z0-9]{6}$)
+  // Room status values allowed by the database: waiting, playing, finished, cancelled.
+  const ROOM_LEFT = 'cancelled';
   const STALE_ROOM_MS = 30 * 60 * 1000; // waiting rooms older than this are not listed
 
   // ---------- message signing ----------
@@ -2087,8 +2103,8 @@ BA.modules['net/rooms.js'] = (() => {
     need();
     const { data, error } = await db().from(SCHEMA.rooms)
       .select(`${C.room.id}, ${C.room.code}, ${C.room.host}, ${C.room.difficulty}, ${C.room.status}, ${C.room.created}, members:${SCHEMA.roomPlayers}(${C.member.player})`)
-      .eq(C.room.private, false).eq(C.room.status, 'waiting')
-      .gt(C.room.created, new Date(Date.now() - STALE_ROOM_MS).toISOString())
+      .eq(C.room.visibility, 'public').eq(C.room.status, 'waiting')
+      .gt(C.room.updated, new Date(Date.now() - STALE_ROOM_MS).toISOString())
       .order(C.room.created, { ascending: false }).limit(12);
     if (error) throw friendly(error);
     const hostIds = [...new Set(data.map((r) => r[C.room.host]))];
@@ -2110,7 +2126,7 @@ BA.modules['net/rooms.js'] = (() => {
     for (let attempt = 0; attempt < 4; attempt++) {
       const code = makeCode();
       const { data, error } = await db().from(SCHEMA.rooms).insert({
-        [C.room.code]: code, [C.room.host]: app.profile.id, [C.room.private]: !!isPrivate,
+        [C.room.code]: code, [C.room.host]: app.profile.id, [C.room.visibility]: isPrivate ? 'private' : 'public',
         [C.room.difficulty]: difficulty, [C.room.status]: 'waiting',
       }).select().single();
       if (error && /duplicate|unique/i.test(error.message)) continue;
@@ -2139,18 +2155,35 @@ BA.modules['net/rooms.js'] = (() => {
 
   async function joinRoom(room) {
     if (room[C.room.status] !== 'waiting') throw new Error('That match has already started.');
-    const { count } = await db().from(SCHEMA.roomPlayers).select('*', { count: 'exact', head: true }).eq(C.member.room, room[C.room.id]);
-    if ((count || 0) >= 4) throw new Error('That room is full (4 players).');
-    await addMember(room[C.room.id]);
+    await addMember(room[C.room.id]); // refuses a 5th player, but lets a member back into a full room
     return new OnlineLobby(room);
   }
 
   async function addMember(roomId) {
-    const { error } = await db().from(SCHEMA.roomPlayers).upsert({
-      [C.member.room]: roomId, [C.member.player]: app.profile.id, [C.member.robot]: app.robot, [C.member.ready]: false,
-      [C.member.key]: await myPublicKey(),
-    }, { onConflict: `${C.member.room},${C.member.player}` });
-    if (error) throw friendly(error);
+    // Each player has a seat (slot 1-4, unique per room). Keep the seat when re-joining.
+    const me = app.profile.id;
+    const fields = { [C.member.robot]: app.robot, [C.member.ready]: false, [C.member.key]: await myPublicKey() };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { data: rows, error: readErr } = await db().from(SCHEMA.roomPlayers)
+        .select(`${C.member.player}, ${C.member.slot}`).eq(C.member.room, roomId);
+      if (readErr) throw friendly(readErr);
+      const mine = rows.find((r) => r[C.member.player] === me);
+      if (mine) {
+        const { error } = await db().from(SCHEMA.roomPlayers).update(fields)
+          .eq(C.member.room, roomId).eq(C.member.player, me);
+        if (error) throw friendly(error);
+        return;
+      }
+      const used = new Set(rows.map((r) => r[C.member.slot]));
+      const slot = [1, 2, 3, 4].find((n) => !used.has(n));
+      if (!slot) throw new Error('That room is full (4 players).');
+      const { error } = await db().from(SCHEMA.roomPlayers)
+        .insert({ [C.member.room]: roomId, [C.member.player]: me, [C.member.slot]: slot, ...fields });
+      if (!error) return;
+      if (!/duplicate|unique/i.test(error.message)) throw friendly(error);
+      // Someone took that seat at the same moment: look again.
+    }
+    throw new Error('Could not get a seat in that room. Try again.');
   }
 
   // ---------- lobby + match channel ----------
@@ -2159,7 +2192,7 @@ BA.modules['net/rooms.js'] = (() => {
       this.room = room;
       this.roomId = room[C.room.id];
       this.code = room[C.room.code];
-      this.isPrivate = !!room[C.room.private];
+      this.isPrivate = room[C.room.visibility] === 'private';
       this.hostId = room[C.room.host];
       this.myId = app.profile.id;
       this.isHost = this.hostId === this.myId;
@@ -2396,7 +2429,7 @@ BA.modules['net/rooms.js'] = (() => {
           { method: 'DELETE', headers, keepalive: true }).catch(() => {});
         if (this.isHost) {
           fetch(`${base}${SCHEMA.rooms}?${C.room.id}=eq.${q(this.roomId)}`,
-            { method: 'PATCH', headers, body: JSON.stringify({ [C.room.status]: 'closed' }), keepalive: true }).catch(() => {});
+            { method: 'PATCH', headers, body: JSON.stringify({ [C.room.status]: ROOM_LEFT }), keepalive: true }).catch(() => {});
         }
       } catch { /* ignore */ }
     }
@@ -2408,7 +2441,7 @@ BA.modules['net/rooms.js'] = (() => {
       this.channel = null;
       if (ch) { try { await ch.untrack(); } catch { /* ignore */ } db().removeChannel(ch); }
       await db().from(SCHEMA.roomPlayers).delete().eq(C.member.room, this.roomId).eq(C.member.player, this.myId);
-      if (this.isHost) await db().from(SCHEMA.rooms).update({ [C.room.status]: 'closed' }).eq(C.room.id, this.roomId);
+      if (this.isHost) await db().from(SCHEMA.rooms).update({ [C.room.status]: ROOM_LEFT }).eq(C.room.id, this.roomId);
     }
   }
 
