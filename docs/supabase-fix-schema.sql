@@ -25,6 +25,14 @@ create trigger ba_rooms_touch before update on public.ba_rooms
   for each row execute function public.ba_touch_updated_at();
 
 -- 3. Who may read and write what ------------------------------------------------------
+-- Table privileges first (without these: "permission denied for table ..."). RLS below then
+-- limits which rows each player can touch.
+grant usage on schema public to anon, authenticated;
+grant select, insert, update on public.ba_rooms to authenticated;
+grant select, insert, update, delete on public.ba_room_players to authenticated;
+grant select on public.ba_players to anon, authenticated;
+grant select on public.ba_player_stats to anon, authenticated;
+
 alter table public.ba_rooms enable row level security;
 
 drop policy if exists "ba rooms read" on public.ba_rooms;
