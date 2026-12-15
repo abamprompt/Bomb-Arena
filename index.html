@@ -79,6 +79,10 @@ body.form-open #install-btn { display: none; }
   font: 700 13px/1.25 'Exo 2', system-ui, sans-serif; color: #e8f4ff; background: rgba(8, 20, 48, .88);
   border: 1.5px solid #34c6ff; box-shadow: 0 4px 18px rgba(0, 0, 0, .35); backdrop-filter: blur(6px); pointer-events: auto; }
 #netbar[hidden] { display: none; }
+.panel.lan .bigcode { text-align: center; font: 800 46px/1.1 'Baloo 2', system-ui, sans-serif; letter-spacing: 8px; color: #ffd45c;
+  background: #081833; border: 2px solid #2f63b8; border-radius: 14px; padding: 8px 4px; margin: 6px auto 4px; user-select: all; -webkit-user-select: all; }
+.panel.lan p.small { font-size: 13px; opacity: .7; margin-top: 6px; }
+.panel.lan input.code { text-transform: uppercase; }
 #netbar.nb-warn { border-color: #ffd45c; color: #ffe9a8; }
 #netbar.nb-bad { border-color: #ff5c7a; color: #ffc2cd; }
 #netbar.nb-ok { border-color: #22c55e; color: #b6ffd0; }
@@ -4422,11 +4426,14 @@ BA.modules['net/rooms.js'] = (() => {
     if (!db()) throw new Error('Online play is not configured.');
     if (!app.profile) throw new Error('Sign in to play online.');
   }
-  function makeCode() {
+  const LAN_PREFIX = 'L';   // LOCAL WIFI room codes start with L; online codes never do
+  function makeCode(lan = false) {
     let s = '';
     const a = new Uint32Array(6);
     crypto.getRandomValues(a);
     for (const v of a) s += CODE_CHARS[v % CODE_CHARS.length];
+    if (lan) s = LAN_PREFIX + s.slice(1);
+    else if (s[0] === LAN_PREFIX) s = 'M' + s.slice(1);
     return s;
   }
   function friendly(error) {
@@ -4477,6 +4484,7 @@ BA.modules['net/rooms.js'] = (() => {
 
   async function joinRoomByCode(code) {
     need();
+    if (/^L[A-Z0-9]{5}$/i.test(String(code).trim())) throw new Error('This is a LOCAL WIFI room code. Go back and choose LOCAL WIFI → JOIN ROOM.');
     const { data, error } = await db().from(SCHEMA.rooms).select('*').eq(C.room.code, code.toUpperCase()).maybeSingle();
     if (error) throw friendly(error);
     if (!data) throw new Error('No room with that code.');
@@ -4848,7 +4856,95 @@ BA.modules['net/rooms.js'] = (() => {
       losses: r[C.stats.losses] || 0, points: r[C.stats.points] || 0, robot: r[C.stats.robot] || null,
     }));
   }
-  return { SCHEMA, listPublicRooms, createRoom, joinRoomByCode, joinRoomById, OnlineLobby, SupabaseTransport, fetchLeaderboard,
+  // ---------- LOCAL WIFI room code ("beacon") ----------
+  /*
+   * Lets phones find each other with a short room code instead of a QR code. It is a normal private
+   * room (same tables, same security rules, same signed messages) that only carries the WebRTC
+   * connection set-up. The game itself then runs phone-to-phone over the WiFi, so internet is
+   * needed only while a phone connects. Codes start with "L"; the online menu refuses them.
+   */
+  let activeBeacon = null;
+  addEventListener('pagehide', () => { activeBeacon?.closeNow(); });
+  class LanBeacon {
+    static async host({ difficulty }) {
+      need();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const { data, error } = await db().from(SCHEMA.rooms).insert({
+          [C.room.code]: makeCode(true), [C.room.host]: app.profile.id, [C.room.visibility]: 'private',
+          [C.room.difficulty]: difficulty || 'easy', [C.room.status]: 'waiting',
+        }).select().single();
+        if (error && /duplicate|unique/i.test(error.message)) continue;
+        if (error) throw friendly(error);
+        await addMember(data[C.room.id]);
+        const b = new LanBeacon(data, true);
+        await b.#open();
+        return b;
+      }
+      throw new Error('Could not create a room code. Try again.');
+    }
+    static async join(code) {
+      need();
+      code = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!/^L[A-Z0-9]{5}$/.test(code)) throw new Error('A LOCAL WIFI room code has 6 letters/numbers and starts with L.');
+      const { data, error } = await db().from(SCHEMA.rooms).select('*').eq(C.room.code, code).maybeSingle();
+      if (error) throw friendly(error);
+      if (!data || data[C.room.status] !== 'waiting') throw new Error('No open LOCAL WIFI room with that code.');
+      await addMember(data[C.room.id]);
+      const b = new LanBeacon(data, false);
+      await b.#open();
+      return b;
+    }
+    constructor(row, isHost) {
+      this.roomId = row[C.room.id];
+      this.code = row[C.room.code];
+      this.hostId = row[C.room.host];
+      this.isHost = isHost;
+      this.myId = app.profile.id;
+      this.onMessage = null;              // (msg, from): `from` is the PROVEN account id of the sender
+      this.transport = new SupabaseTransport({ roomId: this.roomId, myId: this.myId });
+      this.transport.onMessage = (m, from) => this.onMessage?.(m, from);
+      this.channel = null;
+      this.keepAlive = null;
+      this.closed = false;
+    }
+    async #open() {
+      const ch = this.channel = db().channel(`ba-room-${this.roomId}`, { config: { private: true, broadcast: { self: false, ack: false } } });
+      this.transport.bind(ch);
+      try { const { data } = await db().auth.getSession(); if (data.session) db().realtime.setAuth(data.session.access_token); } catch { /* ignore */ }
+      await new Promise((res, rej) => {
+        const t = setTimeout(() => rej(new Error('Could not reach the server. Check the internet connection.')), 12000);
+        ch.subscribe((st) => {
+          if (st === 'SUBSCRIBED') { clearTimeout(t); res(); }
+          else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { clearTimeout(t); rej(new Error('Could not open the room on the server.')); }
+        });
+      }).catch((e) => { this.close(); throw e; });
+      activeBeacon = this;
+      // keep the room from being closed as stale (the touch trigger refreshes updated_at)
+      if (this.isHost) this.keepAlive = setInterval(() => { db().from(SCHEMA.rooms).update({ [C.room.status]: 'waiting' }).eq(C.room.id, this.roomId).then(() => {}, () => {}); }, 10 * 60000);
+    }
+    send(msg) { if (!this.closed) this.transport.send(msg); }
+    closeNow() {
+      // page closing: same keepalive clean-up as the online lobby
+      if (this.closed) return;
+      OnlineLobby.prototype.leaveNow.call({ roomId: this.roomId, myId: this.myId, isHost: this.isHost });
+      this.closed = true;
+    }
+    async close() {
+      if (activeBeacon === this) activeBeacon = null;
+      clearInterval(this.keepAlive);
+      const ch = this.channel; this.channel = null;
+      this.transport.close();
+      if (ch) try { db().removeChannel(ch); } catch { /* ignore */ }
+      if (this.closed) return;
+      this.closed = true;
+      try {
+        await db().from(SCHEMA.roomPlayers).delete().eq(C.member.room, this.roomId).eq(C.member.player, this.myId);
+        if (this.isHost) await db().from(SCHEMA.rooms).update({ [C.room.status]: ROOM_LEFT }).eq(C.room.id, this.roomId);
+      } catch { /* offline: the server closes stale rooms itself */ }
+    }
+  }
+
+  return { LanBeacon, SCHEMA, listPublicRooms, createRoom, joinRoomByCode, joinRoomById, OnlineLobby, SupabaseTransport, fetchLeaderboard,
            TRANSPORT_CONTRACT, LOBBY_CONTRACT, missingContract };
 })();
 
@@ -5106,7 +5202,8 @@ BA.modules['net/lan.js'] = (() => {
       if (this.isHost) {
         const n = this.members.filter((m) => !m.isBot).length;
         const lost = this.members.filter((m) => m.away).length;
-        return `LOCAL WIFI • Host • ${n} player${n === 1 ? '' : 's'}${lost ? ` • ${lost} reconnecting` : ''}`;
+        const code = this.beacon ? ` • Code ${this.beacon.code}` : '';
+        return `LOCAL WIFI${code} • ${n} player${n === 1 ? '' : 's'}${lost ? ` • ${lost} reconnecting` : ''}`;
       }
       const i = this.transport.info('host');
       if (!i) return 'LOCAL WIFI • Not connected';
@@ -5116,9 +5213,9 @@ BA.modules['net/lan.js'] = (() => {
     linkInfo(id = 'host') { return this.transport.info(this.isHost ? id : 'host'); }
 
     // ----- host: one invite = one new (or returning) phone -----
-    async createInvite() {
+    async createInvite({ rejoin = false } = {}) {
       if (!this.isHost) throw new Error('Only the host can invite.');
-      const away = this.members.some((m) => m.away);
+      const away = rejoin || this.members.some((m) => m.away && !m.out);
       if (this.match && !away) throw new Error('A match is running. New players can join after it ends.');
       if (this.members.length >= MAX_PLAYERS && !away) throw new Error('The room is full (4 players).');
       const pc = new RTCPeerConnection({ iceServers: STUN });
@@ -5161,6 +5258,88 @@ BA.modules['net/lan.js'] = (() => {
       };
     }
 
+    // ----- room code (internet only while connecting; see LanBeacon in net/rooms.js) -----
+    attachBeacon(beacon) {
+      this.beacon = beacon;
+      beacon.onMessage = (m, from) => { if (m && typeof m === 'object') this.#beaconMsg(m, from); };
+      this.onChange();
+    }
+    #pending = new Map();      // host: account id -> { inv, n }
+    #want = null;              // guest: the request we are waiting on
+
+    async #beaconMsg(m, from) {
+      const b = this.beacon;
+      if (!b) return;
+      if (this.isHost) {
+        if (m.t === 'lan-req' && typeof m.n === 'string' && m.n.length <= 32) {
+          const known = this.members.some((x) => x.uid === from);
+          const old = this.#pending.get(from);
+          if (old) { old.inv.cancel(); this.#pending.delete(from); }
+          if (this.#pending.size >= 4) return;                 // a few phones at a time
+          let inv;
+          try { inv = await this.createInvite({ rejoin: known }); }
+          catch (e) { b.send({ t: 'lan-no', to: from, n: m.n, why: e.message }); return; }
+          const entry = { inv, n: m.n };
+          this.#pending.set(from, entry);
+          inv.joined.then((r) => { const mm = this.members.find((x) => x.id === r.id); if (mm) mm.uid = from; }, () => {})
+            .finally(() => { if (this.#pending.get(from) === entry) this.#pending.delete(from); });
+          setTimeout(() => { if (this.#pending.get(from) === entry) { inv.cancel(); this.#pending.delete(from); } }, 40000);
+          b.send({ t: 'lan-offer', to: from, n: m.n, code: inv.code });
+          return;
+        }
+        if (m.t === 'lan-ans' && typeof m.code === 'string') {
+          const pe = this.#pending.get(from);
+          if (!pe || pe.n !== m.n) return;                   // only the phone we sent this offer to
+          try { await pe.inv.accept(m.code); } catch { /* bad answer: the guest will time out and ask again */ }
+        }
+        return;
+      }
+      // guest: only the room's host may answer, and only to our own request
+      if (from !== b.hostId || m.to !== b.myId || !this.#want || m.n !== this.#want.n) return;
+      const w = this.#want;
+      if (m.t === 'lan-no') { this.#want = null; clearTimeout(w.timer); w.reject(new Error(String(m.why || 'The host refused.').slice(0, 160))); return; }
+      if (m.t === 'lan-offer' && typeof m.code === 'string') {
+        this.#want = null; clearTimeout(w.timer);
+        try {
+          const ans = await this.acceptInvite(m.code);
+          b.send({ t: 'lan-ans', n: w.n, code: ans });
+          let t;
+          await Promise.race([this.joined, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(BLOCKED)), 20000); })]).finally(() => clearTimeout(t));
+          w.resolve();
+        } catch (e) { w.reject(e); }
+      }
+    }
+
+    /** Guest: ask the host (through the room code) for a connection, and wait until we are in. */
+    connectByCode() {
+      const b = this.beacon;
+      if (!b) return Promise.reject(new Error('No room code.'));
+      if (this.#want) { clearTimeout(this.#want.timer); this.#want.reject(new Error('cancelled')); }
+      return new Promise((resolve, reject) => {
+        const w = { n: secret().slice(0, 16), resolve, reject, tries: 0, timer: null };
+        this.#want = w;
+        const ask = () => {
+          if (this.#want !== w) return;
+          if (w.tries++ >= 5) { this.#want = null; reject(new Error('The host phone did not answer. Check the code, and that the host is in the LOCAL WIFI room with internet on.')); return; }
+          b.send({ t: 'lan-req', n: w.n });
+          w.timer = setTimeout(ask, 3000);
+        };
+        ask();
+      });
+    }
+
+    /** Guest: after losing the host, try the room code again for up to `ms`. */
+    async autoReconnect(ms = 60000) {
+      const until = Date.now() + ms;
+      let last = null;
+      while (Date.now() < until && !this.left && this.hostLost) {
+        try { await this.connectByCode(); return true; }
+        catch (e) { last = e; if (e.message === 'cancelled') return false; await new Promise((r) => setTimeout(r, 2000)); }
+      }
+      if (!this.hostLost) return true;
+      throw last || new Error('Could not reconnect.');
+    }
+
     // ----- guest: answer the host's code (also used to reconnect) -----
     async acceptInvite(offerCode) {
       const d = await unpack(offerCode);
@@ -5198,7 +5377,7 @@ BA.modules['net/lan.js'] = (() => {
     }
     #showNote(text, kind) {
       const buttons = [];
-      if (this.isHost && this.match && this.members.some((m) => m.away)) {
+      if (this.isHost && this.match && this.members.some((m) => m.away && !m.out)) {
         buttons.push({ label: 'INVITE', onClick: () => BA.modules['net/lanUI.js'].openHostInvite(this, null) });
       }
       netbar.show(String(text).slice(0, 140), { kind, ms: buttons.length ? 0 : 3500, buttons });
@@ -5270,7 +5449,7 @@ BA.modules['net/lan.js'] = (() => {
           if (sync) this.transport.sendTo(back.id, sync);
         }
         this.#note(`${back.name} reconnected ✓`, 'ok');
-        waiter?.resolve(back.name);
+        waiter?.resolve({ name: back.name, id: back.id });
         return;
       }
       if (this.members.some((m) => m.id === from)) return;
@@ -5288,7 +5467,7 @@ BA.modules['net/lan.js'] = (() => {
       this.members.push({ id: from, name, robot, ready: false, token: tok || null });
       this.transport.sendTo(from, { t: 'welcome', id: from, hostId: this.myId });
       this.#broadcastLobby();
-      waiter?.resolve(name);
+      waiter?.resolve({ name, id: from });
     }
 
     #bye(id) {
@@ -5326,6 +5505,7 @@ BA.modules['net/lan.js'] = (() => {
           this.dropTimers.set(id, setTimeout(() => {
             this.dropTimers.delete(id);
             if (!m.away) return;
+            m.out = true;
             this.ctl?.sim.forfeit(id);
             this.#note(`${m.name} did not come back and is out.`, 'bad');
           }, GRACE_MS));
@@ -5425,6 +5605,8 @@ BA.modules['net/lan.js'] = (() => {
       for (const t of this.dropTimers.values()) clearTimeout(t);
       if (this.isHost) this.transport.send({ t: 'closed' });
       else this.transport.sendTo('host', { t: 'bye' });
+      if (this.#want) { clearTimeout(this.#want.timer); this.#want = null; }
+      this.beacon?.close(); this.beacon = null;
       if (!this.isHost) try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
       setTimeout(() => this.transport.close(), 150);   // let the goodbye go out first
     }
@@ -5439,17 +5621,40 @@ BA.modules['net/lan.js'] = (() => {
 // ===================================================================================
 BA.modules['net/lanUI.js'] = (() => {
   const { LanLobby, netbar, GRACE_MS } = BA.modules['net/lan.js'];
+  const { app } = BA.modules['state.js'];
+  const rooms = () => BA.modules['net/rooms.js'];
+  const canUseCode = () => !!(app.profile && BA.modules['net/backend.js'].db());
+  const CODE_KEY = 'ba_lan_code';
+  const codeErr = (e) => (/sign in/i.test(e?.message || '') ? 'Sign in first (PLAY ONLINE → sign in) to use a room code. Or use QR below.' : (e?.message || String(e)));
   const ov = () => document.getElementById('overlay');
   const game = () => window.__baGame;
 
+  // Phaser also listens for finger/mouse presses on the whole window; a press on an HTML panel
+  // must not reach the game screen underneath (it used to tap a lobby slot through the panel).
+  let guarded = false;
+  function guardOverlay(o) {
+    if (guarded || !o) return;
+    guarded = true;
+    for (const t of ['mousedown', 'pointerdown', 'touchstart', 'mouseup', 'pointerup', 'touchend']) o.addEventListener(t, (e) => e.stopPropagation());
+  }
+  if (typeof document !== 'undefined') guardOverlay(ov());
+  let closeT = null;
   function panel(html) {
     const root = ov();
+    guardOverlay(root);
     stopScan();
+    clearTimeout(closeT); root.style.background = '';
     root.innerHTML = `<div class="panel lan">${html}</div>`;
     root.hidden = false;
     return root.firstElementChild;
   }
-  function close() { const r = ov(); r.hidden = true; r.innerHTML = ''; stopScan(); }
+  function close() {
+    // Empty the overlay at once, but keep it (invisible) for a moment so the finger lifting off
+    // the button does not also tap the game screen underneath.
+    const r = ov(); r.innerHTML = ''; r.style.background = 'transparent'; stopScan();
+    clearTimeout(closeT);
+    closeT = setTimeout(() => { r.hidden = true; r.style.background = ''; }, 250);
+  }
 
   /** Leave whatever is on screen and open a scene (works from HTML buttons, no scene needed). */
   function goScene(key, data) {
@@ -5512,6 +5717,11 @@ BA.modules['net/lanUI.js'] = (() => {
       const lobby = new LanLobby({ isHost: true });
       // short pause: the finger lifting off this button must not land on the new lobby screen
       setTimeout(() => scene.scene.start('Lobby', { lobby }), 250);
+      if (canUseCode()) {
+        rooms().LanBeacon.host({ difficulty: lobby.difficulty })
+          .then((b) => { if (lobby.left) b.close(); else { lobby.attachBeacon(b); netbar.show(`Room code: ${b.code} — the other phones type it in LOCAL WIFI → JOIN ROOM`, { kind: 'ok', ms: 6000 }); } })
+          .catch((e) => netbar.show(`No room code (${e.message}). Use INVITE PLAYER → QR instead.`, { kind: 'warn', ms: 6000 }));
+      }
     };
     p.querySelector('[data-a=join]').onclick = () => openJoin();
   }
@@ -5522,6 +5732,15 @@ BA.modules['net/lanUI.js'] = (() => {
     const again = !!existing;
     const p = panel(`
       <h2>${again ? 'RECONNECT' : 'JOIN ROOM'}</h2>
+      ${again ? '' : `<div data-k="codebox">
+        <p class="sub">Type the <b>room code</b> shown on the host phone (it starts with L).</p>
+        <input class="code" data-k="code" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="L·····">
+        <div class="row"><button class="btn" data-a="code" type="button">JOIN</button></div>
+        <p class="sub small">Both phones need internet only while connecting. Then the game runs over the WiFi.</p>
+        <div class="msg" data-k="cmsg"></div>
+        <div class="row"><button class="btn alt" data-a="toqr" type="button">NO INTERNET? JOIN WITH QR</button></div>
+      </div>`}
+      <div data-k="qrbox" ${again ? '' : 'hidden'}>
       <p class="sub"><b>1.</b> On the host phone, the host taps <b>${again ? 'INVITE' : 'INVITE PLAYER'}</b>. Scan its QR code, or paste its code.</p>
       <textarea class="code" data-k="offer" placeholder="Host code (starts with BA1.)"></textarea>
       <video data-k="video" playsinline muted hidden></video>
@@ -5533,6 +5752,7 @@ BA.modules['net/lanUI.js'] = (() => {
         <div class="row"><button class="btn alt" data-a="copy" type="button">COPY</button><button class="btn alt" data-a="share" type="button">SHARE…</button></div>
       </div>
       <div class="msg" data-k="msg"></div>
+      </div>
       <div class="row"><button class="btn alt" data-a="cancel" type="button">${again ? 'BACK' : 'CANCEL'}</button></div>`);
     const q = (k) => p.querySelector(`[data-k=${k}]`);
     const msg = (t, cls = '') => { const m = q('msg'); m.className = 'msg ' + cls; m.textContent = t; };
@@ -5542,6 +5762,33 @@ BA.modules['net/lanUI.js'] = (() => {
       if (again) { openHostLost(lobby); return; }
       lobby.leave(); close();
     };
+    if (!again) {
+      const ci = q('code'), cm = (t, cls = '') => { const m = q('cmsg'); m.className = 'msg ' + cls; m.textContent = t; };
+      try { ci.value = sessionStorage.getItem(CODE_KEY) || ''; } catch { /* ignore */ }
+      ci.oninput = () => { ci.value = ci.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); };
+      ci.onkeydown = (e) => { if (e.key === 'Enter') p.querySelector('[data-a=code]').click(); };
+      p.querySelector('[data-a=toqr]').onclick = () => { q('codebox').hidden = true; q('qrbox').hidden = false; };
+      if (!canUseCode()) cm('Sign in first (PLAY ONLINE → sign in) to use a room code. No account or no internet? Use QR.', '');
+      p.querySelector('[data-a=code]').onclick = async (e) => {
+        const btn = e.target;
+        btn.disabled = true; cm('Connecting…');
+        let beacon = null;
+        try {
+          beacon = await rooms().LanBeacon.join(ci.value);
+          if (done) { beacon.close(); return; }
+          try { sessionStorage.setItem(CODE_KEY, beacon.code); } catch { /* ignore */ }
+          lobby.attachBeacon(beacon);
+          cm('Found the room. Connecting to the host phone…');
+          await lobby.connectByCode();
+          if (done) return;
+          cm('Connected!', 'ok');
+          setTimeout(() => { close(); afterJoin(lobby); }, 250);
+        } catch (err) {
+          if (lobby.beacon === beacon && beacon) { beacon.close(); lobby.beacon = null; }
+          btn.disabled = false; cm(codeErr(err), 'err');
+        }
+      };
+    }
     p.querySelector('[data-a=scan]').onclick = () => scan(q('video'), (c) => { q('offer').value = c; p.querySelector('[data-a=answer]').click(); }, (e) => msg(e, 'err'));
     p.querySelector('[data-a=copy]').onclick = (e) => copy(q('answer').value, e.target);
     p.querySelector('[data-a=share]').onclick = (e) => share(q('answer').value, e.target);
@@ -5571,6 +5818,7 @@ BA.modules['net/lanUI.js'] = (() => {
 
   // ---------- guest: the host phone stopped answering ----------
   function openHostLost(lobby) {
+    if (lobby.beacon && !lobby.left) { openAutoReconnect(lobby); return; }
     const secs = Math.round(GRACE_MS / 1000);
     const p = panel(`
       <h2>CONNECTION LOST</h2>
@@ -5583,12 +5831,41 @@ BA.modules['net/lanUI.js'] = (() => {
     p.querySelector('[data-a=leave]').onclick = () => { lobby.leave(); close(); goScene('Character'); };
   }
 
+  function openAutoReconnect(lobby) {
+    const p = panel(`
+      <h2>RECONNECTING…</h2>
+      <p class="sub">The connection to the host phone dropped. Reconnecting with the room code <b>${lobby.beacon.code}</b> — no scanning needed.</p>
+      <p class="sub small">This needs internet on both phones. If it does not work, use QR.</p>
+      <div class="msg" data-k="msg">Trying…</div>
+      <div class="row"><button class="btn alt" data-a="qr" type="button">USE QR</button><button class="btn alt" data-a="leave" type="button">LEAVE</button></div>`);
+    const msg = (t, cls = '') => { const m = p.querySelector('[data-k=msg]'); m.className = 'msg ' + cls; m.textContent = t; };
+    let stop = false;
+    p.querySelector('[data-a=qr]').onclick = () => { stop = true; openJoin(null, lobby); };
+    p.querySelector('[data-a=leave]').onclick = () => { stop = true; lobby.leave(); close(); goScene('Character'); };
+    lobby.autoReconnect(60000).then((ok) => {
+      if (stop || !ov().contains(p)) return;
+      if (ok) { msg('Reconnected!', 'ok'); setTimeout(() => { close(); afterJoin(lobby); }, 300); }
+    }).catch((e) => {
+      if (stop || !ov().contains(p)) return;
+      msg(`${e.message} The host may have left. Tap LEAVE, or USE QR if the host's game is still open.`, 'err');
+    });
+  }
+
   // ---------- host: invite one phone at a time (new player, or a player who dropped) ----------
   async function openHostInvite(lobby, scene) {
     if (!lobby.isHost) { if (scene) BA.modules['ui/widgets.js'].toast(scene, 'Only the host can invite players.', '#ffd45c'); return; }
     const rejoin = !!lobby.match;
     const p = panel(`
       <h2>${rejoin ? 'REJOIN PLAYER' : 'INVITE PLAYER'}</h2>
+      ${lobby.beacon && !rejoin ? `<div data-k="codebox">
+        <p class="sub">On the other phone: <b>LOCAL WIFI → JOIN ROOM</b>, then type this room code:</p>
+        <div class="bigcode">${lobby.beacon.code}</div>
+        <p class="sub small">Both phones need internet only while connecting. No scanning needed.</p>
+        <div class="row"><button class="btn" data-a="close2" type="button">OK</button><button class="btn alt" data-a="toqr" type="button">NO INTERNET? USE QR</button></div>
+      </div>` : ''}
+      ${lobby.beacon && rejoin ? '<p class="sub">Players with internet reconnect by themselves with the room code. Use this QR only if that does not work.</p>' : ''}
+      ${!lobby.beacon && !rejoin ? '<p class="sub small">Tip: sign in (PLAY ONLINE) before creating the room to get a short room code — then nobody needs to scan.</p>' : ''}
+      <div data-k="qrbox" ${lobby.beacon && !rejoin ? 'hidden' : ''}>
       <p class="sub"><b>1.</b> ${rejoin ? 'On the phone that lost connection: tap <b>RECONNECT</b>, then scan this QR code.'
         : 'On the other phone: <b>LOCAL WIFI → JOIN ROOM</b>, then scan this QR code (or paste the code).'}</p>
       <div class="qr" data-k="qr"><p class="sub">Preparing…</p></div>
@@ -5599,11 +5876,18 @@ BA.modules['net/lanUI.js'] = (() => {
       <video data-k="video" playsinline muted hidden></video>
       <div class="row"><button class="btn alt" data-a="scan" type="button">SCAN QR</button><button class="btn" data-a="connect" type="button">CONNECT</button></div>
       <div class="msg" data-k="msg"></div>
-      <div class="row"><button class="btn alt" data-a="close" type="button">DONE</button></div>`);
+      <div class="row"><button class="btn alt" data-a="close" type="button">DONE</button></div>
+      </div>`);
+    let wantQr = !(lobby.beacon && !rejoin);
     const q = (k) => p.querySelector(`[data-k=${k}]`);
     const msg = (t, cls = '') => { const m = q('msg'); m.className = 'msg ' + cls; m.textContent = t; };
     let inv = null;
     p.querySelector('[data-a=close]').onclick = () => { inv?.cancel(); close(); };
+    const c2 = p.querySelector('[data-a=close2]');
+    if (c2) {
+      c2.onclick = () => close();
+      p.querySelector('[data-a=toqr]').onclick = () => { q('codebox').hidden = true; q('qrbox').hidden = false; wantQr = true; makeQr(); };
+    }
     p.querySelector('[data-a=copy]').onclick = (e) => copy(q('offer').value, e.target);
     p.querySelector('[data-a=share]').onclick = (e) => share(q('offer').value, e.target);
     p.querySelector('[data-a=scan]').onclick = () => scan(q('video'), (c) => { q('answer').value = c; p.querySelector('[data-a=connect]').click(); }, (e) => msg(e, 'err'));
@@ -5614,7 +5898,7 @@ BA.modules['net/lanUI.js'] = (() => {
       try {
         await inv.accept(q('answer').value);
         let timer;
-        const name = await Promise.race([
+        const { name } = await Promise.race([
           inv.joined,
           new Promise((_, rej) => { timer = setTimeout(async () => rej(new Error('Timed out. ' + await inv.diagnose())), 20000); }),
         ]).finally(() => clearTimeout(timer));
@@ -5622,11 +5906,15 @@ BA.modules['net/lanUI.js'] = (() => {
         setTimeout(() => { if (ov().contains(p)) close(); }, 700);
       } catch (err) { btn.disabled = false; msg(err.message || String(err), 'err'); }
     };
-    try {
-      inv = await lobby.createInvite();
-      if (!ov().contains(p)) { inv.cancel(); return; }
-      q('offer').value = inv.code; q('qr').innerHTML = qrSvg(inv.code) || '<p class="sub">QR not available — use COPY.</p>';
-    } catch (err) { msg(err.message || String(err), 'err'); }
+    async function makeQr() {
+      if (inv) return;
+      try {
+        inv = await lobby.createInvite();
+        if (!ov().contains(p)) { inv.cancel(); return; }
+        q('offer').value = inv.code; q('qr').innerHTML = qrSvg(inv.code) || '<p class="sub">QR not available — use COPY.</p>';
+      } catch (err) { msg(err.message || String(err), 'err'); }
+    }
+    if (wantQr) makeQr();
   }
 
   return { openLanMenu, openJoin, openHostInvite, openHostLost, closeOverlay: close, netbar };

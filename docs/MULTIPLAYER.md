@@ -70,3 +70,17 @@ Transport  (moves messages, proves who sent them)
   - Clear setup errors: no network on this phone; phones cannot reach each other (WiFi client
     isolation → use a phone hotspot, turn off VPN).
   - Lobby shows the link type (Direct WiFi / Direct via router) and the ping.
+* Phase 4 — join with a room code (no scanning): done.
+  - Host signed in + internet: CREATE ROOM also makes a private "beacon" room (code starts with L,
+    6 characters, same ba_rooms / ba_room_players tables and Realtime rules; no schema change).
+  - Guest types the code (LOCAL WIFI → JOIN ROOM). The WebRTC offer/answer travel over the
+    room's private channel, signed with ECDSA like online play; the guest only accepts offers
+    from the room's host account, the host only accepts answers from the account it sent the
+    offer to. Game traffic stays phone-to-phone on the WiFi.
+  - If the link drops, a guest with a code reconnects by itself (up to 60 s), no scanning.
+  - Online JOIN refuses L codes; online codes never start with L.
+  - The host keeps the beacon room alive every 10 min; it is cancelled when the host leaves.
+  - Internet is needed only while a phone connects. Without internet (or without an account),
+    QR / copy-paste still works.
+  - Also fixed: a tap on an HTML panel no longer reaches the game screen underneath.
+
