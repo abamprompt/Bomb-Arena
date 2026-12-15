@@ -10,11 +10,11 @@ MatchController             roles: local (practice) · host · client
         ▼
 Lobby  (room, players, ready, start, results)
   • OnlineLobby   — Supabase rooms + presence            [live]
-  • LanLobby      — WebRTC, same contract                [Phase 2, planned]
+  • LanLobby      — WebRTC, same contract                [Phase 2, done]
         │
 Transport  (moves messages, proves who sent them)
   • SupabaseTransport — Realtime broadcast, ECDSA-signed, replay-checked   [live]
-  • LanTransport      — WebRTC DataChannel (one channel per player)         [Phase 2, planned]
+  • LanTransport      — WebRTC DataChannel (one channel per player)         [Phase 2, done]
 ```
 
 ## Transport contract
@@ -49,4 +49,12 @@ Transport  (moves messages, proves who sent them)
 * Phase 0 — WebRTC proof of concept on two Android phones: **passed** (direct LAN, 0 % loss,
   works with the internet switched off; avg RTT ≈ 23 ms).
 * Phase 1 — transport extracted from the online lobby, no behaviour change: **done**.
-* Phase 2 — LOCAL WIFI mode (LanTransport + LanLobby + menu): next.
+* Phase 2 — LOCAL WIFI mode: done (net/lan.js, net/lanUI.js).
+  - Signalling by QR code or copy/paste (offer/answer, deflate + base64url). STUN only, no TURN.
+  - One reliable, ordered DataChannel 'ba' per guest. Host snapshots every 33 ms.
+  - Host accepts only hello / ready / in / bomb / ans from guests; the sender id is the channel
+    owner, so a guest cannot speak for another player, start a match or send snapshots/results.
+  - LAN matches are not ranked and never touch Supabase.
+  - Tested in two headless browsers on one machine. Real two-phone test still required.
+* Phase 3 — reconnect after a WiFi drop, host-leave handling, clearer messages when the
+  network blocks peer connections (client isolation): planned.
