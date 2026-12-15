@@ -1,0 +1,52 @@
+# BOMB ARENA — Multiplayer architecture
+
+## Layers
+
+```
+GameScene / HudScene        draw + input (same for every mode)
+        │
+MatchController             roles: local (practice) · host · client
+        │  uses lobby.net = { send(msg), onMessage(msg, from), snapshotMs? }
+        ▼
+Lobby  (room, players, ready, start, results)
+  • OnlineLobby   — Supabase rooms + presence            [live]
+  • LanLobby      — WebRTC, same contract                [Phase 2, planned]
+        │
+Transport  (moves messages, proves who sent them)
+  • SupabaseTransport — Realtime broadcast, ECDSA-signed, replay-checked   [live]
+  • LanTransport      — WebRTC DataChannel (one channel per player)         [Phase 2, planned]
+```
+
+## Transport contract
+
+| Member | Meaning |
+|---|---|
+| `send(msg)` | Deliver `msg` to every other player in the room. |
+| `onMessage = (msg, from) => {}` | Called for each accepted message. `from` is the sender's **proven** id (signature or the DataChannel it arrived on), never a field inside the message. |
+| `close()` | Stop sending and receiving. |
+| `snapshotMs` (optional) | Host snapshot interval the link can carry. Default 66 ms (online). LAN can use ~33 ms. |
+
+## Lobby contract
+
+`slots()`, `canStart()`, `start()`, `toggleReady()`, `setDifficulty(d)`, `attachMatch(ctl)`,
+`submitResult(result)`, `leaveMatch()`, `leave()`, plus the fields `isHost`, `myId`, `code`,
+`isPrivate`, `difficulty`, `net` and the callbacks `onChange`, `onStart(match)`, `onClosed(why)`.
+
+## Trust model
+
+* The host runs the only authoritative simulation (movement, bombs, explosions, collision,
+  maths answers, deaths, winner). Clients send inputs only: `in`, `bomb`, `ans`.
+* The host ignores input for players that are not in the match, and the transport decides
+  `from`, so a client cannot act for another player.
+* `start` and `snap` messages are accepted only from the host.
+* Online results are saved by the database function `ba_submit_match_result` (host only,
+  every player must be a room member, once per match).
+* Known gap: a modified host can still lie about a winner. LAN matches will therefore be
+  **unranked** (not sent to the leaderboard).
+
+## Phase status
+
+* Phase 0 — WebRTC proof of concept on two Android phones: **passed** (direct LAN, 0 % loss,
+  works with the internet switched off; avg RTT ≈ 23 ms).
+* Phase 1 — transport extracted from the online lobby, no behaviour change: **done**.
+* Phase 2 — LOCAL WIFI mode (LanTransport + LanLobby + menu): next.

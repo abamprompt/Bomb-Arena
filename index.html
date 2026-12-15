@@ -2204,6 +2204,97 @@ BA.modules['net/rooms.js'] = (() => {
     throw new Error('Could not get a seat in that room. Try again.');
   }
 
+  // ---------- transport contract ----------
+  /*
+   * A transport carries match messages between the players of one room. The match code
+   * (MatchController) and the lobbies only use this contract, so ONLINE (Supabase Realtime)
+   * and the planned LOCAL WIFI mode (WebRTC DataChannel) can share all gameplay code:
+   *   send(msg)                    deliver msg to every other player in the room
+   *   onMessage = (msg, from) => {} called for each accepted message; `from` is the sender's
+   *                                 PROVEN player id (never taken from the message itself)
+   *   close()                      stop sending and receiving
+   *   snapshotMs (optional)        host snapshot interval this link can carry (default 66 ms)
+   */
+  const TRANSPORT_CONTRACT = ['send', 'close'];
+
+  /** ONLINE transport: Supabase Realtime broadcast, every message signed (ECDSA P-256) and checked. */
+  class SupabaseTransport {
+    constructor({ roomId, myId }) {
+      this.roomId = roomId;
+      this.myId = myId;
+      this.channel = null;
+      this.onMessage = null;
+      this.keys = new Map();              // player id -> { raw, k, at, last }
+      this.seqOut = Date.now() * 1000;    // rises across lobby sessions on this page, so old messages cannot be replayed
+      this.sendChain = Promise.resolve(); // keeps outgoing messages in order while they are signed
+      this.recvChain = Promise.resolve(); // keeps incoming messages in order while they are checked
+    }
+
+    /** Use this Realtime channel (the lobby owns it; presence stays with the lobby). */
+    bind(ch) {
+      this.channel = ch;
+      ch.on('broadcast', { event: 'm' }, ({ payload }) => this.#onBroadcast(payload));
+    }
+
+    #onBroadcast(payload) {
+      this.recvChain = this.recvChain
+        .then(() => this.#verify(payload))
+        .then((m) => { if (m) this.onMessage?.(m.msg, m.from); })
+        .catch((e) => console.warn('message dropped', e));
+    }
+
+    /** Public key of a room member, read from their own membership row. */
+    async #keyFor(id, force) {
+      const c = this.keys.get(id);
+      if (c && c.k && !force) return c;
+      if (c && Date.now() - c.at < 3000) return null; // looked up moments ago: do not hammer the database
+      const { data } = await db().from(SCHEMA.roomPlayers).select(C.member.key)
+        .eq(C.member.room, this.roomId).eq(C.member.player, id).maybeSingle();
+      const raw = data?.[C.member.key] || null;
+      if (c && c.raw === raw) { c.at = Date.now(); return c.k ? c : null; }
+      let k = null;
+      if (raw) { try { k = await crypto.subtle.importKey('raw', fromB64(raw), KEY_ALG, false, ['verify']); } catch { k = null; } }
+      const e = { raw, k, at: Date.now(), last: 0 };
+      this.keys.set(id, e);
+      return k ? e : null;
+    }
+
+    /** Returns { from, msg } only for a correctly signed, new message for this room. */
+    async #verify(p) {
+      if (!this.channel || !p || typeof p.from !== 'string' || typeof p.body !== 'string' || typeof p.sig !== 'string') return null;
+      let key = await this.#keyFor(p.from, false);
+      let ok = !!key && await verifyText(key.k, p.sig, p.body);
+      if (!ok) { // the player may have reloaded and made a new key
+        key = await this.#keyFor(p.from, true);
+        ok = !!key && await verifyText(key.k, p.sig, p.body);
+      }
+      if (!ok) return null;
+      let d;
+      try { d = JSON.parse(p.body); } catch { return null; }
+      if (d.r !== this.roomId || typeof d.n !== 'number' || d.n <= key.last) return null; // wrong room or replayed
+      key.last = d.n;
+      return { from: p.from, msg: d.msg };
+    }
+
+    send(msg) {
+      if (!this.channel) return;
+      const body = JSON.stringify({ r: this.roomId, n: ++this.seqOut, msg });
+      this.sendChain = this.sendChain
+        .then(() => signText(body))
+        .then((sig) => {
+          if (!this.channel) return;
+          this.channel.send({ type: 'broadcast', event: 'm', payload: { from: this.myId, body, sig } }).catch(() => {});
+        })
+        .catch((e) => console.warn('message not sent', e));
+    }
+
+    close() { this.channel = null; this.onMessage = null; }
+  }
+
+  /** Lobby contract used by LobbyScene / GameScene / HudScene (online now, LAN later). */
+  const LOBBY_CONTRACT = ['slots', 'canStart', 'start', 'toggleReady', 'setDifficulty', 'attachMatch', 'submitResult', 'leaveMatch', 'leave'];
+  function missingContract(obj, list) { return list.filter((k) => typeof obj?.[k] !== 'function'); }
+
   // ---------- lobby + match channel ----------
   class OnlineLobby {
     constructor(room) {
@@ -2224,11 +2315,9 @@ BA.modules['net/rooms.js'] = (() => {
       this.match = null;
       this.ctl = null;
       this.dropTimers = new Map();
-      this.net = { send: (msg, o) => this.send(msg, o), onMessage: null };
-      this.keys = new Map();              // player id -> { raw, k, at, last }
-      this.seqOut = Date.now() * 1000;    // rises across lobby sessions on this page, so old messages cannot be replayed
-      this.sendChain = Promise.resolve(); // keeps outgoing messages in order while they are signed
-      this.recvChain = Promise.resolve(); // keeps incoming messages in order while they are checked
+      this.transport = new SupabaseTransport({ roomId: this.roomId, myId: this.myId });
+      this.transport.onMessage = (msg, from) => this.#handle(from, msg);
+      this.net = { send: (msg, o) => this.send(msg, o), onMessage: null, snapshotMs: this.transport.snapshotMs };
       activeLobby = this;
       try { sessionStorage.setItem('ba_room', this.roomId); } catch { /* ignore */ }
       this.#connect();
@@ -2241,7 +2330,7 @@ BA.modules['net/rooms.js'] = (() => {
       ch.on('presence', { event: 'sync' }, () => { this.presence = ch.presenceState(); this.#onPresence(); this.onChange(); });
       ch.on('presence', { event: 'leave' }, ({ key }) => this.#onLeave(key));
       ch.on('presence', { event: 'join' }, ({ key }) => this.#onJoin(key));
-      ch.on('broadcast', { event: 'm' }, ({ payload }) => this.#onBroadcast(payload));
+      this.transport.bind(ch);
       // Private channels check the signed-in user's token, so hand it to Realtime before joining.
       db().auth.getSession().then(({ data }) => {
         if (data.session) db().realtime.setAuth(data.session.access_token);
@@ -2295,46 +2384,6 @@ BA.modules['net/rooms.js'] = (() => {
       }
     }
 
-    #onBroadcast(payload) {
-      this.recvChain = this.recvChain
-        .then(() => this.#verify(payload))
-        .then((m) => { if (m) this.#handle(m.from, m.msg); })
-        .catch((e) => console.warn('message dropped', e));
-    }
-
-    /** Public key of a room member, read from their own membership row. */
-    async #keyFor(id, force) {
-      const c = this.keys.get(id);
-      if (c && c.k && !force) return c;
-      if (c && Date.now() - c.at < 3000) return null; // looked up moments ago: do not hammer the database
-      const { data } = await db().from(SCHEMA.roomPlayers).select(C.member.key)
-        .eq(C.member.room, this.roomId).eq(C.member.player, id).maybeSingle();
-      const raw = data?.[C.member.key] || null;
-      if (c && c.raw === raw) { c.at = Date.now(); return c.k ? c : null; }
-      let k = null;
-      if (raw) { try { k = await crypto.subtle.importKey('raw', fromB64(raw), KEY_ALG, false, ['verify']); } catch { k = null; } }
-      const e = { raw, k, at: Date.now(), last: 0 };
-      this.keys.set(id, e);
-      return k ? e : null;
-    }
-
-    /** Returns { from, msg } only for a correctly signed, new message for this room. */
-    async #verify(p) {
-      if (!this.channel || !p || typeof p.from !== 'string' || typeof p.body !== 'string' || typeof p.sig !== 'string') return null;
-      let key = await this.#keyFor(p.from, false);
-      let ok = !!key && await verifyText(key.k, p.sig, p.body);
-      if (!ok) { // the player may have reloaded and made a new key
-        key = await this.#keyFor(p.from, true);
-        ok = !!key && await verifyText(key.k, p.sig, p.body);
-      }
-      if (!ok) return null;
-      let d;
-      try { d = JSON.parse(p.body); } catch { return null; }
-      if (d.r !== this.roomId || typeof d.n !== 'number' || d.n <= key.last) return null; // wrong room or replayed
-      key.last = d.n;
-      return { from: p.from, msg: d.msg };
-    }
-
     #handle(from, msg) {
       if (!msg) return;
       if (msg.t === 'start') {
@@ -2351,14 +2400,7 @@ BA.modules['net/rooms.js'] = (() => {
 
     send(msg, o = {}) {
       if (!this.channel) return;
-      const body = JSON.stringify({ r: this.roomId, n: ++this.seqOut, msg });
-      this.sendChain = this.sendChain
-        .then(() => signText(body))
-        .then((sig) => {
-          if (!this.channel) return;
-          this.channel.send({ type: 'broadcast', event: 'm', payload: { from: this.myId, body, sig } }).catch(() => {});
-        })
-        .catch((e) => console.warn('message not sent', e));
+      this.transport.send(msg);
       void o;
     }
 
@@ -2457,6 +2499,7 @@ BA.modules['net/rooms.js'] = (() => {
       try { sessionStorage.removeItem('ba_room'); } catch { /* ignore */ }
       const ch = this.channel;
       this.channel = null;
+      this.transport?.close();
       if (ch) { try { await ch.untrack(); } catch { /* ignore */ } db().removeChannel(ch); }
       await db().from(SCHEMA.roomPlayers).delete().eq(C.member.room, this.roomId).eq(C.member.player, this.myId);
       if (this.isHost) await db().from(SCHEMA.rooms).update({ [C.room.status]: ROOM_LEFT }).eq(C.room.id, this.roomId);
@@ -2485,7 +2528,8 @@ BA.modules['net/rooms.js'] = (() => {
       losses: r[C.stats.losses] || 0, points: r[C.stats.points] || 0, robot: r[C.stats.robot] || null,
     }));
   }
-  return { SCHEMA, listPublicRooms, createRoom, joinRoomByCode, joinRoomById, OnlineLobby, fetchLeaderboard };
+  return { SCHEMA, listPublicRooms, createRoom, joinRoomByCode, joinRoomById, OnlineLobby, SupabaseTransport, fetchLeaderboard,
+           TRANSPORT_CONTRACT, LOBBY_CONTRACT, missingContract };
 })();
 
 // ===================================================================================
@@ -2600,7 +2644,7 @@ BA.modules['game/MatchController.js'] = (() => {
         if (this.role === 'host') {
           this.pendingEvents.push(...events);
           this.snapTimer += dtMs;
-          if (this.snapTimer >= SNAPSHOT_MS || this.sim.state.over) {
+          if (this.snapTimer >= (this.net?.snapshotMs || SNAPSHOT_MS) || this.sim.state.over) {
             this.snapTimer = 0;
             this.net.send({ t: 'snap', s: this.sim.snapshot(), e: this.pendingEvents.splice(0).map(slimEvent) }, { volatile: true });
           }
@@ -2639,7 +2683,7 @@ BA.modules['game/MatchController.js'] = (() => {
       this.sim.predictMove(this.localId, dt);
       for (const q of this.sim.state.players) {
         if (q.id === this.localId || !q.renderFrom) continue;
-        const k = Math.min(1, (performance.now() - q.renderFrom.at) / SNAPSHOT_MS);
+        const k = Math.min(1, (performance.now() - q.renderFrom.at) / (this.net?.snapshotMs || SNAPSHOT_MS));
         q.renderX = q.renderFrom.x + (q.x - q.renderFrom.x) * k;
         q.renderY = q.renderFrom.y + (q.y - q.renderFrom.y) * k;
       }
@@ -3317,6 +3361,10 @@ BA.modules['scenes/LobbyScene.js'] = (() => {
 
     create() {
       if (!this.model) { fadeTo(this, 'Rooms'); return; }
+      if (!this.practice) {
+        const miss = BA.modules['net/rooms.js'].missingContract(this.model, BA.modules['net/rooms.js'].LOBBY_CONTRACT);
+        if (miss.length) console.warn('lobby is missing', miss);
+      }
       this.build();
       this.model.onChange = () => this.refresh();
       if (!this.practice) {
