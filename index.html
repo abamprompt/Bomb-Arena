@@ -2986,16 +2986,16 @@ BA.modules['scenes/RoomBrowserScene.js'] = (() => {
       neonButton(this, f, bx, L.y(290), 170 * L.s, 52 * L.s, 'CREATE', () => this.create_(false), { size: 18 * L.s, color: 0xffc23d });
       neonButton(this, f, bx, L.y(360), 170 * L.s, 52 * L.s, 'PRIVATE', () => this.create_(true), { size: 18 * L.s, color: 0x9b4dff });
       neonButton(this, f, bx, L.y(430), 170 * L.s, 52 * L.s, 'ENTER CODE', () => this.codeEntry(), { size: 18 * L.s, color: 0x22c55e });
-      neonButton(this, f, bx, L.y(500), 170 * L.s, 52 * L.s, 'REFRESH', () => this.load(), { size: 18 * L.s });
+      neonButton(this, f, bx, L.y(500), 170 * L.s, 52 * L.s, 'REFRESH', () => this.loadRooms(), { size: 18 * L.s });
       text(this, L.x(688), L.y(680), 'BACK', { size: 26 * L.s });
       f.add(L.rect([565, 652, 810, 708]), () => fadeTo(this, 'Character'), { label: 'Back', radius: 28 * L.s });
       this.input.keyboard.on('keydown-ESC', () => fadeTo(this, 'Character'));
       this.cameras.main.fadeIn(200, 3, 9, 26);
-      this.load();
-      this.timer = this.time.addEvent({ delay: 5000, loop: true, callback: () => this.load(true) });
+      this.loadRooms();
+      this.timer = this.time.addEvent({ delay: 5000, loop: true, callback: () => this.loadRooms(true) });
     }
 
-    async load(quiet) {
+    async loadRooms(quiet) {
       if (!quiet) this.msg.setText('Loading rooms…');
       try {
         const rooms = await listPublicRooms();
@@ -3026,7 +3026,7 @@ BA.modules['scenes/RoomBrowserScene.js'] = (() => {
       try {
         const lobby = await joinRoomById(room.id);
         fadeTo(this, 'Lobby', { lobby });
-      } catch (e) { this.msg.setText(''); toast(this, e.message || 'Could not join', '#ff6b81', 3000); this.load(true); }
+      } catch (e) { this.msg.setText(''); toast(this, e.message || 'Could not join', '#ff6b81', 3000); this.loadRooms(true); }
     }
 
     codeEntry() {
@@ -4130,17 +4130,17 @@ BA.modules['scenes/LeaderboardScene.js'] = (() => {
         score: text(this, L.x(1080), L.y(y), '', { size: 24 * L.s, color: '#ffffff' }),
       }));
       this.msg = text(this, L.x(688), L.y(457), '', { size: 24 * L.s, color: '#ffd45c', wrap: 700 * L.s, depth: 20 });
-      this.sortBtns = SORTS.map(([k, label], i) => neonButton(this, f, L.x(1260), L.y(300 + i * 70), 150 * L.s, 50 * L.s, label, () => { this.sort = k; this.page = 0; this.load(); }, { size: 18 * L.s, color: 0xffc23d }));
-      neonButton(this, f, L.x(110), L.y(380), 120 * L.s, 50 * L.s, '▲ PREV', () => { this.page = Math.max(0, this.page - 1); this.load(); }, { size: 16 * L.s });
-      neonButton(this, f, L.x(110), L.y(450), 120 * L.s, 50 * L.s, '▼ NEXT', () => { this.page++; this.load(); }, { size: 16 * L.s });
+      this.sortBtns = SORTS.map(([k, label], i) => neonButton(this, f, L.x(1260), L.y(300 + i * 70), 150 * L.s, 50 * L.s, label, () => { this.sort = k; this.page = 0; this.loadBoard(); }, { size: 18 * L.s, color: 0xffc23d }));
+      neonButton(this, f, L.x(110), L.y(380), 120 * L.s, 50 * L.s, '▲ PREV', () => { this.page = Math.max(0, this.page - 1); this.loadBoard(); }, { size: 16 * L.s });
+      neonButton(this, f, L.x(110), L.y(450), 120 * L.s, 50 * L.s, '▼ NEXT', () => { this.page++; this.loadBoard(); }, { size: 16 * L.s });
       text(this, L.x(688), L.y(680), 'BACK', { size: 26 * L.s });
       f.add(L.rect([565, 652, 810, 708]), () => fadeTo(this, 'Menu'), { label: 'Back', radius: 28 * L.s });
       this.input.keyboard.on('keydown-ESC', () => fadeTo(this, 'Menu'));
       this.cameras.main.fadeIn(200, 3, 9, 26);
-      this.load();
+      this.loadBoard();
     }
 
-    async load() {
+    async loadBoard() {
       this.rowObjs.forEach((r) => { r.rank.setText(''); r.name.setText(''); r.sub.setText(''); r.score.setText(''); r.avatar.setVisible(false); });
       if (!app.online) { this.msg.setText(app.offlineReason || 'The leaderboard needs an online connection.'); return; }
       this.msg.setText('Loading…');
