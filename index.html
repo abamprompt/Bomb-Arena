@@ -42,6 +42,12 @@ html, body {
 #rotate small { font-size: 15px; color: #cfe8ff; opacity: .85; }
 @keyframes ba-rotate { 0%, 25% { transform: rotate(0deg); } 55%, 85% { transform: rotate(-90deg); } 100% { transform: rotate(0deg); } }
 @media (orientation: portrait) and (pointer: coarse), (orientation: portrait) and (hover: none) { #rotate { display: grid; } }
+/* Forms (sign in, sign up, room code) can be filled in upright: hide the rotate screen while one is open. */
+body.form-open #rotate { display: none !important; }
+.rotate-auth { width: min(360px, 88vw); margin-top: 8px; }
+.rotate-auth[hidden] { display: none; }
+.rotate-auth .row { margin-top: 12px; }
+.rotate-auth .btn { font-size: 15px; }
 #game canvas { display: block; }
 
 #boot {
@@ -61,6 +67,9 @@ html, body {
   background: rgba(3, 9, 26, .72); padding: 16px;
 }
 #overlay[hidden] { display: none; }
+#overlay { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+/* Short screens (landscape phone, keyboard open): start at the top so every field and button can be scrolled to. */
+@media (max-height: 520px) { #overlay { place-items: start center; } }
 .panel {
   width: min(440px, 100%); padding: 26px 24px 22px; border-radius: 22px;
   background: linear-gradient(160deg, rgba(18, 47, 102, .96), rgba(8, 20, 48, .97));
@@ -162,10 +171,36 @@ window.addEventListener('unhandledrejection', function (e) { console.warn('unhan
 })();
 </script>
 <div id="overlay" hidden></div>
+<script>
+// While a form is open, allow portrait: hide the rotate screen and release the landscape lock.
+(function () {
+  var ov = document.getElementById('overlay');
+  var sync = function () {
+    var open = !ov.hidden;
+    if (open === document.body.classList.contains('form-open')) return;
+    document.body.classList.toggle('form-open', open);
+    try {
+      var o = screen.orientation;
+      if (!o) return;
+      if (open) { if (o.unlock) o.unlock(); }
+      else if (document.fullscreenElement && o.lock) { o.lock('landscape').catch(function () {}); }
+    } catch (e) { /* not supported (iOS Safari): nothing to release */ }
+  };
+  new MutationObserver(sync).observe(ov, { attributes: true, attributeFilter: ['hidden'] });
+  sync();
+})();
+</script>
 <div id="rotate" role="alert">
   <div class="phone" aria-hidden="true"></div>
   <p>PLEASE ROTATE YOUR DEVICE<br>TO LANDSCAPE MODE</p>
   <small>BOMB ARENA is played with your phone held sideways.</small>
+  <div class="rotate-auth" id="rotate-auth" hidden>
+    <small>Sign in or create an account first, holding your phone upright:</small>
+    <div class="row">
+      <button class="btn" type="button" data-mode="login">SIGN IN</button>
+      <button class="btn alt" type="button" data-mode="register">CREATE ACCOUNT</button>
+    </div>
+  </div>
 </div>
 
 
@@ -4256,6 +4291,25 @@ BA.modules['scenes/SettingsScene.js'] = (() => {
 
   initBackend(); // without a Supabase key the game runs offline (practice vs bots)
 
+  // Sign-in buttons on the rotate screen, so accounts can be made with the phone upright.
+  (function () {
+    var box = document.getElementById('rotate-auth');
+    if (!box) return;
+    var menu = function () {
+      var g = window.__baGame;
+      var sc = g && g.scene && g.scene.getScene('Menu');
+      return sc && sc.scene.isActive() ? sc : null;
+    };
+    box.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('button[data-mode]');
+      var sc = b && menu();
+      if (sc && !document.body.classList.contains('form-open')) sc.openAuth(b.dataset.mode);
+    });
+    setInterval(function () {
+      var app = BA.modules['state.js'].app;
+      box.hidden = !(app.online && !app.user && menu());
+    }, 600);
+  })();
   window.__baGame = new Phaser.Game({
     type: Phaser.AUTO,
     parent: 'game',
