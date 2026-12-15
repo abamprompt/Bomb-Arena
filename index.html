@@ -5401,6 +5401,7 @@ BA.modules['net/lan.js'] = (() => {
       if (msg.t === 'welcome') {
         this.myId = msg.id; this.hostId = msg.hostId;
         if (this.hostLost) { this.hostLost = false; netbar.show('Reconnected ✓', { kind: 'ok', ms: 2500 }); }
+        if (msg.rejoin) setTimeout(() => this.ctl?.resendInput?.(), 300);
         return;
       }
       if (msg.t === 'full') { this.#joinFail?.(new Error(msg.why || 'The room is full or the match has already started.')); return; }
@@ -5930,6 +5931,7 @@ BA.modules['game/MatchController.js'] = (() => {
   //   client : this device sends inputs and draws the host's snapshots (own movement predicted).
   const { GameSim } = BA.modules['core/sim.js'];
   const { Bot } = BA.modules['core/bot.js'];
+  const { publicChallenge } = BA.modules['core/managers/MathChallengeManager.js'];
 
   const SNAPSHOT_MS = 66;   // ~15 Hz state sync
   const EVENT_TYPES_FOR_CLIENTS = null; // all events are forwarded
@@ -5973,7 +5975,7 @@ BA.modules['game/MatchController.js'] = (() => {
       if (this.role === 'client') {
         // Predict own movement locally; tell the host only when it changes.
         this.sim.setInput(this.localId, dir);
-        if (dir !== this.lastSentDir) { this.lastSentDir = dir; this.net.send({ t: 'in', d: dir }); }
+        if (dir !== this.lastSentDir) { this.lastSentDir = dir; this.lastInputSent = performance.now(); this.net.send({ t: 'in', d: dir }); }
       } else {
         this.sim.setInput(this.localId, dir);
       }
@@ -5988,7 +5990,7 @@ BA.modules['game/MatchController.js'] = (() => {
     answer(value) {
       const ch = this.challenge;
       if (!ch) return;
-      if (this.role === 'client') { this.net.send({ t: 'ans', v: value, s: ch.seq }); this.challenge = { ...ch, waiting: true }; return; }
+      if (this.role === 'client') { this.net.send({ t: 'ans', v: value, s: ch.seq }); this.challenge = { ...ch, waiting: true, value, sentAt: performance.now() }; return; }
       this.sim.answer(this.localId, value, ch.seq);
     }
 
@@ -6003,6 +6005,7 @@ BA.modules['game/MatchController.js'] = (() => {
         return;
       }
       if (this.role === 'client' && msg.t === 'snap') {
+        if (msg.fin != null && msg.fin !== this.match.seed) return;   // a repeat from an earlier match
         this.snapBuffer.push({ at: performance.now(), snap: msg.s });
         if (this.snapBuffer.length > 4) this.snapBuffer.shift();
         if (msg.e?.length) this.pendingEvents.push(...msg.e);
@@ -6039,14 +6042,31 @@ BA.modules['game/MatchController.js'] = (() => {
         events = this.sim.drainEvents();
         if (this.role === 'host') {
           this.pendingEvents.push(...events);
+          // A lost snapshot must not leave a player stuck: every 0.5 s, repeat each open maths
+          // question (the owner ignores a question it already has).
+          this.mathTimer = (this.mathTimer || 0) + dtMs;
+          if (this.mathTimer >= 500) {
+            this.mathTimer = 0;
+            for (const p of this.sim.state.players) {
+              if (p.alive && p.challenge) this.pendingEvents.push({ type: 'mathOpen', id: p.id, challenge: publicChallenge(p.challenge), again: 1 });
+            }
+          }
           this.snapTimer += dtMs;
           if (this.snapTimer >= (this.net?.snapshotMs || SNAPSHOT_MS) || this.sim.state.over) {
             this.snapTimer = 0;
             this.net.send({ t: 'snap', s: this.sim.snapshot(), e: this.pendingEvents.splice(0).map(slimEvent) }, { volatile: true });
           }
+          if (this.sim.state.over) this.#repeatFinal();
         }
       }
+      const evs = [];
       for (const e of events) {
+        if (e.type === 'mathOpen' && e.again) {
+          // repeated question (network safety): only fills in what this phone is missing
+          if (e.id === this.localId && this.role === 'client') this.#healChallenge(e.challenge);
+          continue;
+        }
+        evs.push(e);
         if (e.id === this.localId) {
           if (e.type === 'mathOpen') this.challenge = e.challenge;
           if (e.type === 'mathResult') this.challenge = e.final || e.correct ? null : e.challenge;
@@ -6054,7 +6074,40 @@ BA.modules['game/MatchController.js'] = (() => {
         if (e.type === 'death' && e.id === this.localId) this.challenge = null;
         if (e.type === 'gameOver') this.ended = true;
       }
-      if (events.length) this.emit(events);
+      if (evs.length) this.emit(evs);
+    }
+
+    /** Host: the match is over; send the final state a few more times so no phone misses it. */
+    #repeatFinal() {
+      if (this.finalTimer || !this.net) return;
+      const net = this.net;
+      let n = 0;
+      const send = () => {
+        if (++n > 15) { clearInterval(this.finalTimer); return; }
+        const s = this.sim.state;
+        // keeps going for ~4.5 s even after the result screen opened; `fin` ties it to this match only
+        net.send({ t: 'snap', s: this.sim.snapshot(), e: [{ type: 'gameOver', winnerId: s.winnerId }], fin: this.match.seed });
+      };
+      this.finalTimer = setInterval(send, 300);
+    }
+
+    /** Client: the host says our question is open but we lost it, or our answer went missing. */
+    #healChallenge(ch) {
+      if (!ch) return;
+      const cur = this.challenge;
+      if (!cur || cur.seq !== ch.seq) { this.challenge = ch; return; }
+      if (cur.waiting && performance.now() - (cur.sentAt || 0) > 1500) {
+        cur.sentAt = performance.now();
+        this.net.send({ t: 'ans', v: cur.value, s: cur.seq });
+      }
+    }
+
+    /** Client: send our current direction again (after a reconnect, or as a regular safety net). */
+    resendInput() {
+      if (this.role !== 'client' || !this.net) return;
+      this.lastSentDir = this.inputDir;
+      this.lastInputSent = performance.now();
+      this.net.send({ t: 'in', d: this.inputDir });
     }
 
     #clientUpdate(dt) {
@@ -6066,15 +6119,20 @@ BA.modules['game/MatchController.js'] = (() => {
         this.sim.applySnapshot(latest.snap);
         this.lastSnap = latest;
         const meNow = this.me;
-        if (keep && meNow.alive && Math.abs(keep.x - meNow.x) + Math.abs(keep.y - meNow.y) < 0.9 && !meNow.frozenUntil && !meNow.challenge) {
+        const t = this.sim.state.time;
+        if (keep && meNow.alive && Math.abs(keep.x - meNow.x) + Math.abs(keep.y - meNow.y) < 0.9 && meNow.frozenUntil <= t && meNow.stunUntil <= t && !meNow.challenge) {
           Object.assign(meNow, keep);
         }
+        // The host says we have no open question: close a panel that would otherwise block the controls.
+        if (meNow && (!meNow.alive || !meNow.challenge) && this.challenge) this.challenge = null;
         // Remote robots: remember where they were for smooth interpolation.
         for (const p of this.sim.state.players) {
           if (p.id === this.localId) continue;
           p.renderFrom = { x: p.renderX ?? p.x, y: p.renderY ?? p.y, at: performance.now() };
         }
       }
+      // Safety net: repeat our direction every second while holding it (a lost message would stop us).
+      if (this.inputDir && performance.now() - (this.lastInputSent || 0) > 1000) this.resendInput();
       // Predict only our own movement (the host stays authoritative).
       this.sim.predictMove(this.localId, dt);
       for (const q of this.sim.state.players) {
@@ -7184,6 +7242,10 @@ BA.modules['scenes/GameScene.js'] = (() => {
       this.matchData = data.match;
       this.practice = data.practice;
       this.lobby = data.lobby || null;
+      // this scene object is reused for every match: start clean
+      this.finished = false;
+      clearTimeout(this.finishBackup);
+      this.dirStack = []; this.touchDir = null;
     }
 
     create() {
@@ -7492,7 +7554,12 @@ BA.modules['scenes/GameScene.js'] = (() => {
           case 'teleport': this.teleportFx(e); break;
           case 'suddenDeath': sfx.alarm(); toast(this.scene.get('Hud'), 'SUDDEN DEATH! The arena is closing in!', '#ff6b81', 3000); break;
           case 'mathCombo': if (e.id === this.ctl.localId) toast(this.scene.get('Hud'), 'MATH COMBO! Your next bomb is a POWER BOMB!', '#ffd45c', 2600); break;
-          case 'gameOver': this.time.delayedCall(1600, () => this.finish(e.winnerId)); break;
+          case 'gameOver':
+            this.time.delayedCall(1600, () => this.finish(e.winnerId));
+            // backup on the real clock (scene timers stop if this screen is paused)
+            clearTimeout(this.finishBackup);
+            this.finishBackup = setTimeout(() => { if (this.sys?.isActive() || this.sys?.isPaused()) this.finish(e.winnerId); }, 3500);
+            break;
           default: break;
         }
       }
@@ -7518,8 +7585,11 @@ BA.modules['scenes/GameScene.js'] = (() => {
         players: s.players.map((p) => ({ id: p.id, name: p.name, robot: p.robot, alive: p.alive, isBot: p.isBot, deathTime: p.deathTime, deathCause: p.deathCause, stats: { ...p.stats } })),
       };
       app.lastResult = result;
-      if (this.lobby && this.ctl.role === 'host') this.lobby.submitResult?.(result);
-      this.scene.stop('Hud');
+      clearTimeout(this.finishBackup);
+      try { if (this.lobby && this.ctl.role === 'host') this.lobby.submitResult?.(result); } catch (e) { console.warn('submitResult', e); }
+      // close anything still open over the match (pause menu settings), then show the result
+      for (const k of ['Settings', 'Hud']) { try { if (this.scene.isActive(k) || this.scene.isPaused(k)) this.scene.stop(k); } catch { /* ignore */ } }
+      if (this.scene.isPaused()) this.scene.resume();
       this.scene.start('Result', { result, practice: this.practice, lobby: this.lobby, match: this.matchData });
     }
   }
@@ -7553,6 +7623,12 @@ BA.modules['scenes/HudScene.js'] = (() => {
       this.ctl = data.ctl;
       this.practice = data.practice;
       this.lobby = data.lobby;
+      // Phaser reuses this scene object for every match: panels from the last match (the
+      // "you are out" card, the pause menu, the maths panel) must not carry over, or they keep
+      // blocking the joystick and bomb button in the next match.
+      this.pauseUI = null; this.elimUI = null; this.mathUI = null; this.mathBtns = null; this.mathBar = null;
+      this.mathOpen = false; this.rotateBlocked = false; this.touchUI = null; this.releaseStick = null;
+      this.listOpen = false; this.listKeep = false;
     }
 
     create() {

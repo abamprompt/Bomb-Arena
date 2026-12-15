@@ -13,7 +13,7 @@
  * Updating: change VERSION below whenever this file's list of files changes. Old caches are
  * deleted when the new worker activates. The page is never reloaded during a match.
  */
-const VERSION = 'v5-2026-12-15-lan-code';
+const VERSION = 'v6-2026-12-16-fix-rematch';
 const APP_CACHE = `ba-app-${VERSION}`;
 const CDN_CACHE = 'ba-cdn-v1';
 
